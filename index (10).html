@@ -1,0 +1,2635 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Щелкунчик и Крысиный король</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#0a1024; overflow:hidden; }
+  body { display:flex; align-items:center; justify-content:center; }
+  canvas { display:block; user-select:none; touch-action:none; }
+  html, body { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; overscroll-behavior:none; touch-action:none; }
+  #rotate { display:none; position:fixed; inset:0; z-index:10; background:#0a1024; color:#ffe082; align-items:center; justify-content:center;
+            text-align:center; padding:24px; font:bold 22px/1.5 'Trebuchet MS', Verdana, sans-serif; }
+  @media (orientation:portrait) and (pointer:coarse) { #rotate { display:flex; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="rotate"><div><div style="font-size:64px">⟳</div>Поверни телефон горизонтально<br>Rotate your phone to landscape<br>Телефонды көлденең бұр</div></div>
+<script>
+"use strict";
+
+// ===================== НАСТРОЙКИ =====================
+const W = 1280, H = 720;
+const FIRE = { x:640, y:360, r:38, maxHp:100 };
+// Рядом с огнём лёд тает: у границы жара за 15 с, вплотную к костру за 10 с
+const MELT = { radius:140, near:60, farTime:15, nearTime:10 };
+const PLAYER = { hp:50, speed:170, r:16 };
+const BALL_COOLDOWN = 0.5, TOWER_COOLDOWN = 4;
+const BALL = { speed:560, r:8, cooldown:BALL_COOLDOWN };
+const TOWER = { r:22, hp:30, cooldown:TOWER_COOLDOWN, max:6 };
+const WALL = { hp:30, maxDist:180, perTower:2, half:9 };
+const PLANK = { time:2, max:3, half:15, over:16, near:180 };
+
+// Новые виды мышей добавляются сюда
+const MOUSE = { gnaw:1, gnawEvery:0.3, towerGnawEvery:0.235, fireDmg:5, heroDmg:10, hitEvery:1 };
+const MOUSE_TYPES = {
+  normal: { ...MOUSE, hp:2, speed:50,  r:16, color:"#4d4752" },
+  fast:   { ...MOUSE, hp:1, speed:100, r:13, color:"#a5632f" },
+  // толстая ломает лёд втрое быстрее
+  fat:    { ...MOUSE, hp:6, speed:30,  r:24, color:"#5f5566", fat:true, gnawEvery:0.1, towerGnawEvery:0.078 },
+  // первое попадание только сбивает шлем
+  helmet: { ...MOUSE, hp:3, speed:50,  r:16, color:"#4d4752", helmet:true },
+  // один раз перепрыгивает ёлку, стену или башню
+  jumper: { ...MOUSE, hp:2, speed:60,  r:15, color:"#2f6b4f", jumps:1 },
+  // один раз роет ров, из которого выходят мыши
+  miner:  { ...MOUSE, hp:3, speed:45,  r:17, color:"#6b5138", miner:true }
+};
+const JUMP_TIME = 0.6;
+const LOG = { hp:40, half:14 };                        // упавшая ёлка
+const HOLE = { hp:7, r:24, digTime:4, spawnEvery:5, max:3 };   // ров шахтёра
+const SNOW_SLOW = 2;      // во сколько раз сугроб замедляет всех
+const ICE_BOOST = 1.5;    // во сколько раз мыши быстрее на льду
+const ICE_GRIP = 1.8;     // чем меньше, тем сильнее скользит Щелкунчик
+
+// t - начало волны (с), count - всего мышей, left - из них из-за реки
+const LEVEL_COUNT = 5;   // всего уровней в игре
+const LEVELS = [
+  {
+    river: { x1:195, x2:325 },
+    spawnGap: 1.1,
+    dawn: { start:150, full:195 },
+    hint: "WASD: ходить. ЛКМ: бросить снежок. ПКМ: построить башню. Две башни рядом образуют стену",
+    waves: [
+      { t:3,   count:5,  left:2, type:"normal" },
+      { t:22,  count:7,  left:2, type:"normal" },
+      { t:41,  count:8,  left:3, type:"normal" },
+      { t:60,  count:9,  left:3, type:"normal" },
+      { t:79,  count:10, left:3, type:"normal" },
+      { t:98,  count:11, left:4, type:"normal" },
+      { t:117, count:12, left:4, type:"normal" },
+      { t:136, count:13, left:4, type:"normal" },
+      { t:155, count:14, left:5, type:"normal" },
+      { t:174, count:16, left:5, type:"normal" }
+    ]
+  },
+  {   // уровень 2: сугробы и замёрзшее озеро
+    spawnGap: 0.9,
+    dawn: { start:200, full:245 },
+    hint: "Сугробы замедляют всех. На льду озера мыши бегут быстрее, а Щелкунчик скользит",
+    lake: { x:1055, y:385, rx:165, ry:225 },
+    drifts: [
+      { x:420, y:215, rx:90,  ry:52 },
+      { x:405, y:540, rx:100, ry:58 },
+      { x:700, y:150, rx:105, ry:46 },
+      { x:700, y:615, rx:95,  ry:48 },
+      { x:185, y:375, rx:80,  ry:62 }
+    ],
+    waves: [
+      { t:3,     mix:{ normal:5 } },
+      { t:22.5,  mix:{ normal:4, fast:3 } },
+      { t:42,    mix:{ normal:5, fast:3 } },
+      { t:61.5,  mix:{ normal:4, helmet:3 } },
+      { t:81,    mix:{ normal:4, fast:3, helmet:2 } },
+      { t:100.5, mix:{ normal:5, fast:2, fat:1 } },
+      { t:120,   mix:{ normal:5, fast:3, helmet:2 } },
+      { t:139.5, mix:{ normal:4, helmet:3, fat:1 } },
+      { t:159,   mix:{ normal:5, fast:4, helmet:2 } },
+      { t:178.5, mix:{ normal:4, fast:3, helmet:2, fat:1 } },
+      { t:198,   mix:{ normal:4, fast:3, helmet:3, fat:1 } },
+      { t:217.5, mix:{ normal:5, fast:4, helmet:3, fat:2 } }
+    ]
+  },
+  {   // уровень 3: упавшие ёлки и прыгуны
+    spawnGap: 0.9,
+    dawn: { start:200, full:245 },
+    hint: "Упавшие ёлки мышам придётся прогрызать. Зелёные прыгуны один раз перепрыгивают преграду",
+    logs: [
+      { x1:425, y1:245, x2:425, y2:475 },
+      { x1:855, y1:245, x2:855, y2:475 }
+    ],
+    waves: [
+      { t:3,     mix:{ normal:5 } },
+      { t:22.5,  mix:{ normal:4, jumper:2 } },
+      { t:42,    mix:{ normal:4, fast:3, jumper:2 } },
+      { t:61.5,  mix:{ normal:5, helmet:3 } },
+      { t:81,    mix:{ normal:4, fast:3, jumper:3 } },
+      { t:100.5, mix:{ normal:5, fat:1, jumper:2 } },
+      { t:120,   mix:{ normal:4, fast:3, helmet:2, jumper:2 } },
+      { t:139.5, mix:{ normal:4, helmet:2, fat:1, jumper:3 } },
+      { t:159,   mix:{ normal:5, fast:4, jumper:3 } },
+      { t:178.5, mix:{ normal:4, helmet:3, fat:1, jumper:3 } },
+      { t:198,   mix:{ normal:4, fast:3, helmet:2, fat:1, jumper:3 } },
+      { t:217.5, mix:{ normal:5, fast:3, helmet:2, fat:2, jumper:4 } }
+    ]
+  },
+  {   // уровень 4: озеро слева, замёрзшая река справа, шахтёры
+    river: { x1:135, x2:315, y1:130, y2:645, lake:true, maxPlanks:2 },
+    ice: { x1:965, x2:1095 },
+    spawnGap: 0.9,
+    dawn: { start:260, full:305 },
+    hint: "Шахтёр с фонарём роет ров. Убей его вовремя, а готовый ров обвали семью снежками",
+    waves: [
+      { t:3,     left:2, mix:{ normal:5 } },
+      { t:22.5,  left:2, mix:{ normal:4, fast:2 } },
+      { t:42,    left:2, mix:{ normal:4, miner:1 } },
+      { t:61.5,  left:2, mix:{ normal:4, fast:3 } },
+      { t:81,    left:2, mix:{ normal:4, helmet:2, miner:1 } },
+      { t:100.5, left:3, mix:{ normal:4, fast:3, jumper:2 } },
+      { t:120,   left:2, mix:{ normal:5, fat:1, miner:1 } },
+      { t:139.5, left:3, mix:{ normal:4, helmet:3, jumper:2 } },
+      { t:159,   left:3, mix:{ normal:4, fast:3, miner:1 } },
+      { t:178.5, left:3, mix:{ normal:4, helmet:2, fat:1, jumper:2 } },
+      { t:198,   left:3, mix:{ normal:4, fast:3, miner:1, helmet:2 } },
+      { t:217.5, left:3, mix:{ normal:5, fat:1, jumper:3 } },
+      { t:237,   left:3, mix:{ normal:4, fast:3, helmet:2, miner:1 } },
+      { t:256.5, left:3, mix:{ normal:4, helmet:2, fat:1, jumper:2 } },
+      { t:276,   left:4, mix:{ normal:5, fast:3, helmet:2, fat:1, miner:2 } }
+    ]
+  },
+  {   // уровень 5: бал Крысиного короля
+    spawnGap: 0.9,
+    dawn: { start:9998, full:9999 },     // рассвет наступит только после победы
+    king: { warn:144, t:150 },
+    hint: "Отбей мышей и готовься: скоро придёт сам Крысиный король",
+    bigTree: { x:1110, y:520 },
+    drifts: [
+      { x:360, y:210, rx:90, ry:50 },
+      { x:330, y:540, rx:95, ry:54 },
+      { x:890, y:575, rx:90, ry:48 },
+      { x:900, y:190, rx:85, ry:46 }
+    ],
+    waves: [
+      { t:3,  mix:{ normal:6 } },
+      { t:21, mix:{ normal:4, fast:3, jumper:2 } },
+      { t:39, mix:{ normal:4, helmet:3, miner:1 } },
+      { t:57, mix:{ normal:4, fast:3, jumper:2, fat:1 } },
+      { t:75, mix:{ normal:5, helmet:3, fast:3, miner:1 } },
+      { t:93, mix:{ normal:4, fast:3, helmet:2, jumper:2, fat:1 } },
+      { t:111, mix:{ normal:4, fast:3, helmet:2, miner:1 } },
+      { t:129, mix:{ normal:5, fast:2, jumper:2 } }
+    ]
+  }
+];
+
+// ===================== ЯЗЫК =====================
+const LANG_KEY = "nutcracker-lang";
+const TITLES = { ru:"Щелкунчик и Крысиный король", en:"Nutcracker and the Rat King", kk:"Жаңғақ сындырғыш және Егеуқұйрық патша" };
+let lang = "ru";
+try { const l = localStorage.getItem(LANG_KEY); if (l === "kk" || l === "en" || l === "ru") lang = l; } catch (e) {}
+function setLang(l) {
+  lang = l;
+  try { localStorage.setItem(LANG_KEY, l); } catch (e) {}
+  document.documentElement.lang = l; document.title = TITLES[l];
+}
+setLang(lang);
+
+// Русский текст служит ключом: [английский, казахский]
+const I18N = {
+  "ЩЕЛКУНЧИК": ["NUTCRACKER", "ЖАҢҒАҚ СЫНДЫРҒЫШ"],
+  "и Крысиный король": ["and the Rat King", "және Егеуқұйрық патша"],
+  "Играть": ["Play", "Ойнау"],
+  "Магазин": ["Shop", "Дүкен"],
+  "Выбери уровень": ["Choose a level", "Деңгейді таңда"],
+  "Назад": ["Back", "Артқа"],
+  "Туториал": ["Tutorial", "Оқулық"],
+  "Пауза": ["Paused", "Кідіріс"],
+  "Продолжить": ["Continue", "Жалғастыру"],
+  "Заново": ["Restart", "Қайта бастау"],
+  "В меню": ["Menu", "Мәзір"],
+  "В магазин": ["To the shop", "Дүкенге"],
+  "Победа! Костёр горит": ["Victory! The fire burns", "Жеңіс! Алау жанып тұр"],
+  "С Новым годом!": ["Happy New Year!", "Жаңа жыл құтты болсын!"],
+  "Щелкунчик повержен...": ["The Nutcracker has fallen...", "Жаңғақ сындырғыш жеңілді..."],
+  "Костёр погас...": ["The fire went out...", "Алау сөнді..."],
+  "Новый враг!": ["New enemy!", "Жаңа жау!"],
+  "Крысиный король": ["Rat King", "Егеуқұйрық патша"],
+  "Настройки": ["Settings", "Баптаулар"],
+  "Закрыть": ["Close", "Жабу"],
+  "Язык": ["Language", "Тіл"],
+  "Башня": ["Tower", "Мұнара"],
+  "Левый палец: ходить. Правый: бросать снежки. Кнопка «Башня»: построить башню. Две башни рядом образуют стену": ["Left finger: move. Right finger: throw snowballs. Tower button: build a tower. Two towers close together form a wall", "Сол саусақ: жүру. Оң саусақ: қар добы. «Мұнара»: мұнара салу. Екі мұнара қабырға құрайды"],
+  "Води левым пальцем по экрану: джойстик появится под ним. Пройди немного в любую сторону.": ["Drag your left finger on the screen: a joystick appears under it. Walk a little in any direction.", "Сол саусағыңды экранда жүргіз: астында джойстик пайда болады. Кез келген жаққа аздап жүріп өт."],
+  "Коснись правой половины экрана, чтобы бросить снежок в эту точку. Если держать палец, снежки летят подряд. Перезарядка 0,5 секунды. Брось 3 снежка.": ["Touch the right half of the screen to throw a snowball at that point. Hold your finger to keep throwing. Cooldown is 0.5 seconds. Throw 3 snowballs.", "Экранның оң жағын түртіп, сол нүктеге қар добын лақтыр. Саусақты ұстап тұрсаң, қар добы қатарынан ұшады. Қайта зарядтау 0,5 секунд. 3 қар добын лақтыр."],
+  "Нажми кнопку «Башня», проведи пальцем по полю и отпусти там, где нужно строить. Две башни не дальше 180 пикселей друг от друга образуют стену. Красный силуэт значит «здесь нельзя».": ["Press the Tower button, drag your finger across the field and release where you want to build. Two towers within 180 pixels form a wall. A red outline means “can't build here”.", "«Мұнара» батырмасын бас, саусағыңды алаң бойымен жүргізіп, салатын жерде жібер. Бір-бірінен 180 пиксельден алыс емес екі мұнара қабырға құрайды. Қызыл бейне «мұнда болмайды» дегенді білдіреді."],
+  "Первая ночь": ["The First Night", "Бірінші түн"],
+  "Сугробы и лёд": ["Snowdrifts and Ice", "Қар үйінділері мен мұз"],
+  "Упавшие ёлки": ["Fallen Fir Trees", "Құлаған шыршалар"],
+  "Карагандинская шахта": ["The Karaganda Mine", "Қарағанды шахтасы"],
+  "Бал Крысиного короля": ["The Rat King's Ball", "Егеуқұйрық патшаның балы"],
+  "Звук: вкл": ["Sound: on", "Дыбыс: қосулы"],
+  "Звук: выкл": ["Sound: off", "Дыбыс: өшірулі"],
+  "Esc: пауза": ["Esc: pause", "Esc: кідіріс"],
+  "ЛКМ": ["LMB", "СБ"],
+  "ПКМ": ["RMB", "ОБ"],
+  "ПКМ башня": ["RMB tower", "ОБ мұнара"],
+  "Пробел": ["Space", "Бос орын"],
+  "Залп": ["Volley", "Шабуыл"],
+  "Мороз": ["Frost", "Аяз"],
+  "Метель": ["Blizzard", "Боран"],
+  "Снежный залп": ["Snow Volley", "Қар шабуылы"],
+  "Щелкунчик бросает 8 снежков сразу во все стороны.": ["Throws 8 snowballs at once in all directions.", "8 қар добын бірден барлық бағытқа лақтырады."],
+  "Замораживает мышей вокруг курсора на 3 секунды: они не ходят и не кусают.": ["Freezes mice around the cursor for 3 seconds: they can't move or bite.", "Меңзер маңындағы тышқандарды 3 секундқа қатырады: жүрмейді, тістемейді."],
+  "5 секунд метели: мыши идут в 2 раза медленнее, а Щелкунчик в 1,5 раза медленнее.": ["5 seconds of blizzard: mice are 2x slower, the Nutcracker 1.5x slower.", "5 секунд боран: тышқандар 2 есе, Жаңғақ сындырғыш 1,5 есе баяу."],
+  "Снежок": ["Snowball", "Қар добы"],
+  "Щелкунчик бросает снежок в сторону курсора. 1 урон.": ["Throws a snowball toward the cursor. 1 damage.", "Қар добын меңзер жаққа лақтырады. 1 зақым."],
+  "Ледяная стена": ["Ice Wall", "Мұз қабырға"],
+  "Строит ледяную башню. Две башни рядом образуют стену.": ["Builds an ice tower. Two towers close together form a wall.", "Мұз мұнара салады. Қатар тұрған екі мұнара қабырға құрайды."],
+  "Улучшение: стена вдвое прочнее (60 HP)": ["Upgrade: wall twice as strong (60 HP)", "Жаңарту: қабырға 2 есе берік (60 HP)"],
+  "Улучшение: каждый 5-й снежок наносит 2 урона": ["Upgrade: every 5th snowball deals 2 damage", "Жаңарту: әр 5-ші қар добы 2 зақым береді"],
+  "Способности": ["Abilities", "Қабілеттер"],
+  "Скины": ["Skins", "Скиндер"],
+  "Не хватает": ["Not enough", "Жетпейді"],
+  "Купить": ["Buy", "Сатып алу"],
+  "Куплено": ["Bought", "Сатып алынды"],
+  "Улучшено": ["Upgraded", "Жаңартылды"],
+  "Улучшить": ["Upgrade", "Жаңарту"],
+  "Нажми клавишу...": ["Press a key...", "Пернені бас..."],
+  "Подойдут буквы (кроме WASD), цифры, пробел и Shift. Esc: отмена": ["Letters (except WASD), digits, Space and Shift work. Esc: cancel", "Әріптер (WASD-тен басқа), сандар, бос орын және Shift жарайды. Esc: болдырмау"],
+  "Классический": ["Classic", "Классикалық"],
+  "Красный мундир, как в сказке.": ["A red uniform, just like in the fairy tale.", "Ертегідегідей қызыл мундир."],
+  "Ледяной": ["Icy", "Мұзды"],
+  "Голубой мундир с серебром, под цвет снега и льда.": ["A blue uniform with silver, like snow and ice.", "Қар мен мұздай күміс өрнекті көк мундир."],
+  "Ёлочный": ["Fir Tree", "Шыршалы"],
+  "Зелёный мундир с красным султаном.": ["A green uniform with a red plume.", "Қызыл қауырсынды жасыл мундир."],
+  "Королевский": ["Royal", "Патшалық"],
+  "Фиолетовый мундир с золотом для победителя крыс.": ["A purple and gold uniform for the rat conqueror.", "Егеуқұйрықты жеңгенге алтын өрнекті күлгін мундир."],
+  "Принц": ["Prince", "Ханзада"],
+  "Белый мундир с золотом и корона. Щелкунчик расколдован!": ["A white and gold uniform with a crown. The Nutcracker is freed!", "Алтын өрнекті ақ мундир және тәж. Жаңғақ сындырғыш сиқырдан босады!"],
+  "Надет сейчас": ["Worn now", "Қазір киілген"],
+  "Куплен": ["Owned", "Сатып алынған"],
+  "Надеть": ["Wear", "Кию"],
+  "Надет": ["Worn", "Киілген"],
+  "Закрыт": ["Locked", "Жабық"],
+  "Награда за 5 уровень": ["Reward for level 5", "5-деңгей үшін сыйлық"],
+  "Растает: слишком близко к огню": ["Will melt: too close to the fire", "Ериді: отқа тым жақын"],
+  "WASD: ходить. ЛКМ: бросить снежок. ПКМ: построить башню. Две башни рядом образуют стену": ["WASD: move. LMB: throw a snowball. RMB: build a tower. Two towers close together form a wall", "WASD: жүру. СБ: қар добы. ОБ: мұнара. Екі мұнара қабырға құрайды"],
+  "Сугробы замедляют всех. На льду озера мыши бегут быстрее, а Щелкунчик скользит": ["Snowdrifts slow everyone. On the lake ice mice run faster, and the Nutcracker slides", "Қар үйінділері бәрін баяулатады. Көл мұзында тышқандар жылдам, Жаңғақ сындырғыш сырғиды"],
+  "Упавшие ёлки мышам придётся прогрызать. Зелёные прыгуны один раз перепрыгивают преграду": ["Mice have to gnaw through fallen trees. Green jumpers leap over an obstacle once", "Құлаған шыршаны тышқандар кеміреді. Жасыл секіргіштер кедергіден бір рет секіреді"],
+  "Шахтёр с фонарём роет ров. Убей его вовремя, а готовый ров обвали семью снежками": ["A miner with a lantern digs a trench. Kill him in time, then collapse a finished trench with seven snowballs", "Кенші апан қазады. Оны дер кезінде өлтір, ал дайын апанды жеті қар добымен құлат"],
+  "Отбей мышей и готовься: скоро придёт сам Крысиный король": ["Beat back the mice and get ready: the Rat King himself is coming soon", "Тышқандарды тойтар да дайындал: жақында Егеуқұйрық патшаның өзі келеді"],
+  "Крысиный король! Целься в светящуюся голову": ["Rat King! Aim at the glowing head", "Егеуқұйрық патша! Жарқыраған басты көздеп ат"],
+  "Король в ярости! Уходи из красных зон": ["The king is furious! Leave the red zones", "Патша ашулы! Қызыл аймақтардан кет"],
+  "Ледяная тьма! Добей его, пока горит костёр": ["Icy darkness! Finish him while the fire burns", "Мұздай қараңғылық! Алау жанып тұрғанда оны аяқта"],
+  "Король врезался в лёд и оглушён!": ["The king crashed into the ice and is stunned!", "Патша мұзға соғылып, есеңгіреп қалды!"],
+  "Земля дрожит... кто-то идёт": ["The ground trembles... someone is coming", "Жер дірілдеп тұр... біреу келе жатыр"],
+  "Крысиный король повержен!": ["The Rat King is defeated!", "Егеуқұйрық патша жеңілді!"],
+  "Обычная мышь": ["Regular Mouse", "Қарапайым тышқан"],
+  "Быстрая мышь": ["Fast Mouse", "Жылдам тышқан"],
+  "Толстая мышь": ["Fat Mouse", "Семіз тышқан"],
+  "Мышь в шлеме": ["Helmet Mouse", "Дулыға киген тышқан"],
+  "Мышь-прыгун": ["Jumper Mouse", "Секіргіш тышқан"],
+  "Мышь-шахтёр": ["Miner Mouse", "Кенші тышқан"],
+  "Идёт к костру и грызёт всё на пути: башни, стены и самого Щелкунчика, если он стоит перед ней. Умирает от 2 снежков.": ["Walks to the fire and gnaws everything in the way: towers, walls and the Nutcracker himself if he stands in front. Dies from 2 snowballs.", "Алауға қарай жүріп, жолындағының бәрін кеміреді: мұнараны, қабырғаны және алдында тұрса, Жаңғақ сындырғышты да. 2 қар добынан өледі."],
+  "Бежит вдвое быстрее обычной, но у неё всего 1 HP: хватит одного снежка. Метель и мороз хорошо её сдерживают.": ["Runs twice as fast as a regular mouse, but has only 1 HP: one snowball is enough. Blizzard and Frost hold her back well.", "Қарапайымнан екі есе жылдам жүгіреді, бірақ оның небәрі 1 HP бар: бір қар добы жеткілікті. Боран мен аяз оны жақсы тежейді."],
+  "Крепкая (6 HP) и медленная, но грызёт лёд втрое быстрее. Стена её не удержит надолго, поэтому бей издалека.": ["Tough (6 HP) and slow, but gnaws ice three times faster. A wall won't hold her for long, so hit her from afar.", "Мықты (6 HP) және баяу, бірақ мұзды үш есе жылдам кемереді. Қабырға оны ұзақ ұстамайды, сондықтан алыстан ат."],
+  "Первое попадание только сбивает шлем, даже сильный снежок снимает лишь 1 HP. Всего нужно 3 попадания.": ["The first hit only knocks off the helmet; even a strong snowball takes just 1 HP. It takes 3 hits in total.", "Бірінші тию тек дулығаны ұшырады, күшті қар добы да тек 1 HP алады. Барлығы 3 рет тигізу керек."],
+  "Один раз перепрыгивает ёлку, башню или стену. Добивай её сразу после прыжка.": ["Jumps over a fallen tree, tower or wall once. Finish her right after the jump.", "Құлаған шыршаны, мұнараны немесе қабырғаны бір рет секіріп өтеді. Секірген бойда оны аяқта."],
+  "Останавливается и 4 секунды роет ров. Убей её раньше! Готовый ров выпускает мышей, а чтобы его обвалить, нужно 7 урона.": ["Stops and digs a trench for 4 seconds. Kill her first! A finished trench releases mice, and to collapse it you need 7 damage.", "Тоқтап, 4 секунд бойы апан қазады. Оны ертерек өлтір! Дайын апаннан тышқандар шығады, оны құлату үшін 7 зақым керек."],
+  "Семь голов в коронах. Целься в светящуюся голову: корона слетит, и король будет оглушён. Остерегайся красных зон.": ["Seven heads in crowns. Aim at the glowing head: the crown flies off and the king is stunned. Beware of the red zones.", "Тәж киген жеті бас. Жарқыраған басты көздеп ат: тәж ұшып кетіп, патша есеңгіреп қалады. Қызыл аймақтардан сақ бол."],
+  "Движение": ["Movement", "Қозғалыс"],
+  "Ходи по полю клавишами W, A, S, D. Пройди немного в любую сторону.": ["Move around the field with the W, A, S, D keys. Walk a little in any direction.", "W, A, S, D пернелерімен алаңда жүр. Кез келген жаққа аздап жүріп өт."],
+  "Левая кнопка мыши (ЛКМ) бросает снежок из Щелкунчика в сторону курсора. Перезарядка 0,5 секунды. Брось 3 снежка.": ["The left mouse button (LMB) throws a snowball toward the cursor. Cooldown is 0.5 seconds. Throw 3 snowballs.", "Тінтуірдің сол батырмасы (СБ) қар добын меңзер жаққа лақтырады. Қайта зарядтау 0,5 секунд. 3 қар добын лақтыр."],
+  "Башня и стена": ["Tower and Wall", "Мұнара және қабырға"],
+  "Правая кнопка мыши (ПКМ) строит ледяную башню. Построй две башни не дальше 180 пикселей друг от друга: между ними вырастет стена. Красный силуэт значит «здесь нельзя».": ["The right mouse button (RMB) builds an ice tower. Place two towers within 180 pixels of each other: a wall grows between them. A red outline means “can't build here”.", "Оң батырма (ОБ) мұз мұнара салады. Екі мұнараны бір-бірінен 180 пиксельден алыс емес қой: арасында қабырға өседі. Қызыл бейне «мұнда болмайды» дегенді білдіреді."],
+  "Мыши": ["Mice", "Тышқандар"],
+  "Мыши идут к костру, грызут башни и стены на пути и кусают Щелкунчика, если он стоит перед ними. Обычная мышь умирает от 2 снежков. Убей её!": ["Mice head for the fire, gnaw towers and walls in their way and bite the Nutcracker if he stands in front. A regular mouse dies from 2 snowballs. Kill it!", "Тышқандар алауға қарай жүреді, жолындағы мұнара мен қабырғаны кеміреді, алдында тұрса, Жаңғақ сындырғышты тістейді. Қарапайым тышқан 2 қар добынан өледі. Өлтір!"],
+  "Река": ["River", "Өзен"],
+  "Мыши не могут перейти воду и кладут доску: первая мышь у берега делает это 2 секунды. Убей строителя, и доску начнёт класть следующая. Доска остаётся навсегда. Строить на воде и досках нельзя.": ["Mice can't cross water and lay a plank: the first mouse at the bank does this in 2 seconds. Kill the builder and the next one starts laying the plank. The plank stays forever. You can't build on water or planks.", "Тышқандар суды кесіп өте алмайды, сондықтан тақтай төсейді: жағадағы бірінші тышқан мұны 2 секундта жасайды. Құрылысшыны өлтірсең, келесісі тақтай төсей бастайды. Тақтай мәңгі қалады. Суға және тақтайға құрылыс салуға болмайды."],
+  "Глубокий сугроб": ["Deep Snowdrift", "Терең қар үйіндісі"],
+  "Сугроб замедляет вдвое и Щелкунчика, и мышей. Мышей в сугробе удобно расстреливать.": ["A snowdrift slows both the Nutcracker and mice by half. Mice in a drift are easy targets.", "Қар үйіндісі Жаңғақ сындырғышты да, тышқандарды да екі есе баяулатады. Үйіндідегі тышқандарды атып тастау оңай."],
+  "Лёд": ["Ice", "Мұз"],
+  "На замёрзшей реке или озере мыши бегут в полтора раза быстрее, а Щелкунчик скользит и не сразу останавливается.": ["On a frozen river or lake, mice run 1.5 times faster, while the Nutcracker slides and can't stop right away.", "Қатқан өзенде немесе көлде тышқандар 1,5 есе жылдам жүгіреді, ал Жаңғақ сындырғыш сырғанап, бірден тоқтай алмайды."],
+  "Упавшая ёлка": ["Fallen Fir Tree", "Құлаған шырша"],
+  "Упавшая ёлка перегораживает путь, и мышам приходится её прогрызать. Мыши-прыгуны перепрыгивают ёлки, башни и стены, но только один раз.": ["A fallen tree blocks the way and mice have to gnaw through it. Jumper mice leap over trees, towers and walls, but only once.", "Құлаған шырша жолды жауып тастайды, тышқандар оны кеміруге мәжбүр. Секіргіш тышқандар шыршаны, мұнараны және қабырғаны секіріп өтеді, бірақ тек бір рет."],
+  "Ров шахтёра": ["Miner's Trench", "Кеншінің апаны"],
+  "Мышь-шахтёр роет ров, из которого выходят новые мыши. Убей шахтёра, пока он копает, а готовый ров обвали снежками: нужно 7 урона. Попробуй сам!": ["A miner mouse digs a trench that releases new mice. Kill the miner while he digs, and collapse the finished trench with snowballs: it takes 7 damage. Try it yourself!", "Кенші тышқан апан қазады, одан жаңа тышқандар шығады. Қазып жатқанда кеншіні өлтір, ал дайын апанды қар добымен құлат: 7 зақым керек. Өзің көр!"],
+  "Таяние льда": ["Melting Ice", "Мұздың еруі"],
+  "Рядом с костром лёд тает: башни и стены внутри этого круга исчезают за 10–15 секунд. Строй за его границей.": ["Ice melts near the fire: towers and walls inside this circle disappear within 10–15 seconds. Build outside its border.", "Алаудың жанында мұз ериді: осы шеңбердің ішіндегі мұнаралар мен қабырғалар 10–15 секундта жоғалады. Шеңберден тыс жерге тұрғыз."],
+  "Дальше": ["Next", "Әрі қарай"],
+  "Выполни задание, чтобы продолжить": ["Complete the task to continue", "Жалғастыру үшін тапсырманы орында"],
+  "Туториал пройден!": ["Tutorial complete!", "Оқулық аяқталды!"],
+  "Новые способности и улучшения можно купить в магазине: снежный залп, мороз, метель, сильный снежок и прочные стены.": ["You can buy new abilities and upgrades in the shop: snow volley, frost, blizzard, strong snowball and sturdy walls.", "Жаңа қабілеттер мен жаңартуларды дүкеннен сатып алуға болады: қар шабуылы, аяз, боран, күшті қар добы және берік қабырғалар."]
+};
+// Строки с числами
+const I18N_RULES = [
+  [/^Костёр (\d+)$/, "Fire $1", "Алау $1"],
+  [/^Уровень (\d+)$/, "Level $1", "$1-деңгей"],
+  [/^Получено: \+(\d+) снежинок$/, "Earned: +$1 snowflakes", "Алынды: +$1 қар ұлпасы"],
+  [/^Снежок( \d+\/\d+)$/, "Snowball$1", "Қар добы$1"],
+  [/^Волна (\d+) \/ (\d+)$/, "Wave $1 / $2", "Толқын $1 / $2"],
+  [/^Мышей осталось: (\d+)$/, "Mice left: $1", "Қалған тышқан: $1"],
+  [/^Рвы: (\d+)$/, "Trenches: $1", "Апандар: $1"],
+  [/^Башни: (\d+) \/ (\d+)$/, "Towers: $1 / $2", "Мұнаралар: $1 / $2"],
+  [/^ЛКМ снежок(.*)$/, "LMB snowball$1", "СБ қар добы$1"],
+  [/^Снежинки: (\d+)$/, "Snowflakes: $1", "Қар ұлпалары: $1"],
+  [/^Цена: (\d+) снежинок$/, "Price: $1 snowflakes", "Бағасы: $1 қар ұлпасы"],
+  [/^Перезарядка: (.+) с$/, m => "Cooldown: " + m[1].replace(",", ".") + " s", "Қайта зарядтау: $1 с"],
+  [/^Есть со старта: (.+)$/, "Available from the start: $1", "Басынан бар: $1"],
+  [/^Клавиша: (.+)$/, "Key: $1", "Перне: $1"],
+  [/^Шаг (\d+) из (\d+): (.+)$/, "Step $1 of $2: $3", "$1 / $2 қадам: $3"],
+  [/^Корона сбита! Осталось: (\d+)$/, "Crown knocked off! Left: $1", "Тәж түсті! Қалғаны: $1"],
+  [/^Награда: (\d+) снежинок и скин «Принц»$/, "Reward: $1 snowflakes and the “Prince” skin", "Сыйлық: $1 қар ұлпасы және «Ханзада» скині"],
+  [/^([^:]{1,8}): (.+)$/, "$1: $2", "$1: $2"]     // «Q: Залп»
+];
+function tr(s) {
+  if (lang === "ru" || typeof s !== "string") return s;
+  const i = lang === "en" ? 0 : 1;
+  if (Object.prototype.hasOwnProperty.call(I18N, s)) return I18N[s][i];
+  for (const r of I18N_RULES) {
+    const m = s.match(r[0]);
+    if (m) { const t = r[1 + i]; return typeof t === "function" ? t(m) : t.replace(/\$(\d)/g, (_, n) => tr(m[+n])); }
+  }
+  return s;
+}
+
+// ===================== ЗВУК =====================
+// Всё синтезируется прямо в браузере, внешних файлов нет
+const SOUND_KEY = "nutcracker-sound";
+let soundOn = true;
+try { soundOn = localStorage.getItem(SOUND_KEY) !== "off"; } catch (e) {}
+let AC = null, master = null, musicBus = null, sfxBus = null, noiseBuf = null, windGain = null;
+
+function audioInit() {
+  if (AC) { if (AC.state === "suspended") AC.resume(); return; }
+  const Ctor = window.AudioContext || window.webkitAudioContext;
+  if (!Ctor) return;
+  AC = new Ctor();
+  master = AC.createGain(); master.gain.value = soundOn ? 0.7 : 0; master.connect(AC.destination);
+  musicBus = AC.createGain(); musicBus.gain.value = 0.32; musicBus.connect(master);
+  sfxBus = AC.createGain(); sfxBus.gain.value = 0.8; sfxBus.connect(master);
+  noiseBuf = AC.createBuffer(1, AC.sampleRate*2, AC.sampleRate);
+  const d = noiseBuf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  // тихий вой ветра: шум через медленно гуляющий фильтр
+  const src = AC.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+  const f = AC.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = 420; f.Q.value = 0.7;
+  const lfo = AC.createOscillator(), lg = AC.createGain(); lfo.frequency.value = 0.13; lg.gain.value = 220;
+  lfo.connect(lg); lg.connect(f.frequency); lfo.start();
+  windGain = AC.createGain(); windGain.gain.value = 0.05;
+  src.connect(f); f.connect(windGain); windGain.connect(master); src.start();
+  setInterval(musicTick, 100);
+}
+function setSound(on) {
+  soundOn = on;
+  try { localStorage.setItem(SOUND_KEY, on ? "on" : "off"); } catch (e) {}
+  if (master) master.gain.value = on ? 0.7 : 0;
+}
+
+function tone(freq, dur, type, vol, slideTo, delay, bus) {
+  if (!AC || !soundOn) return;
+  const t = AC.currentTime + (delay || 0);
+  const o = AC.createOscillator(), g = AC.createGain();
+  o.type = type || "sine"; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol || 0.3, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(bus || sfxBus); o.start(t); o.stop(t + dur + 0.05);
+}
+function noise(dur, vol, freq, type, delay, slideTo) {
+  if (!AC || !soundOn) return;
+  const t = AC.currentTime + (delay || 0);
+  const s = AC.createBufferSource(); s.buffer = noiseBuf;
+  const f = AC.createBiquadFilter(); f.type = type || "lowpass"; f.frequency.setValueAtTime(freq || 1500, t);
+  if (slideTo) f.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  const g = AC.createGain();
+  g.gain.setValueAtTime(vol || 0.3, t); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  s.connect(f); f.connect(g); g.connect(sfxBus); s.start(t, Math.random()); s.stop(t + dur + 0.05);
+}
+
+const lastPlayed = {};
+function sfx(name) {
+  if (!AC || !soundOn) return;
+  const now = AC.currentTime, gap = { hit:0.04, pop:0.04, click:0.03, fire:0.2, hurt:0.15, crack:0.08, clink:0.05 }[name] || 0.02;
+  if (now - (lastPlayed[name] || -9) < gap) return;   // слишком частые звуки не наслаиваем
+  lastPlayed[name] = now;
+  switch (name) {
+    case "click":  tone(660, 0.07, "triangle", 0.25); tone(990, 0.06, "triangle", 0.15, 0, 0.04); break;
+    case "buy":    [784,988,1318].forEach((f,i) => tone(f, 0.25, "triangle", 0.25, 0, i*0.08)); break;
+    case "throw":  noise(0.13, 0.25, 2500, "highpass", 0, 6000); tone(500, 0.1, "sine", 0.1, 250); break;
+    case "hit":    noise(0.08, 0.35, 1800, "lowpass"); tone(220, 0.08, "square", 0.12, 110); break;
+    case "clink":  tone(1900, 0.18, "square", 0.12, 1500); tone(2800, 0.14, "triangle", 0.1); break;
+    case "pop":    tone(900, 0.14, "square", 0.18, 180); noise(0.12, 0.25, 3000, "bandpass"); break;
+    case "build":  noise(0.25, 0.3, 700, "lowpass"); tone(1200, 0.3, "triangle", 0.15, 800, 0.03); tone(1800, 0.2, "sine", 0.1, 0, 0.08); break;
+    case "crack":  noise(0.3, 0.4, 2500, "bandpass", 0, 500); tone(150, 0.25, "sawtooth", 0.12, 60); break;
+    case "plank":  tone(140, 0.1, "square", 0.25, 90); tone(120, 0.1, "square", 0.22, 80, 0.12); break;
+    case "hurt":   tone(300, 0.22, "sawtooth", 0.3, 120); noise(0.12, 0.25, 900, "lowpass"); break;
+    case "fire":   noise(0.25, 0.2, 800, "lowpass", 0, 200); tone(180, 0.2, "sawtooth", 0.08, 90); break;
+    case "volley": for (let i = 0; i < 6; i++) noise(0.1, 0.18, 4000, "highpass", i*0.025); tone(400, 0.3, "triangle", 0.15, 900); break;
+    case "frost":  [2400,3200,2800,3800].forEach((f,i) => tone(f, 0.5, "sine", 0.12, f*0.7, i*0.05)); noise(0.5, 0.15, 6000, "highpass"); break;
+    case "wind":   noise(1.4, 0.35, 300, "bandpass", 0, 1400); break;
+    case "dig":    for (let i = 0; i < 4; i++) noise(0.1, 0.3, 600, "lowpass", i*0.09); break;
+    case "roar":   tone(90, 1.1, "sawtooth", 0.35, 45); tone(135, 1.0, "square", 0.15, 60); noise(1.0, 0.25, 500, "lowpass", 0, 120); break;
+    case "crown":  [1046,1318,1568,2093].forEach((f,i) => tone(f, 0.35, "triangle", 0.22, 0, i*0.07)); tone(110, 0.5, "sawtooth", 0.2, 50); break;
+    case "warn":   tone(440, 0.18, "square", 0.15); tone(440, 0.18, "square", 0.15, 0, 0.3); tone(440, 0.18, "square", 0.15, 0, 0.6); break;
+    case "slam":   tone(70, 0.5, "sine", 0.5, 30); noise(0.5, 0.45, 900, "lowpass", 0, 100); break;
+    case "firework": tone(900, 0.4, "sine", 0.1, 2200); noise(0.4, 0.25, 4000, "highpass", 0.35); tone(1500, 0.3, "triangle", 0.1, 0, 0.35); break;
+    case "win":    [523,659,784,1046,1318].forEach((f,i) => tone(f, 0.5, "triangle", 0.25, 0, i*0.13)); break;
+    case "lose":   [392,330,262,196].forEach((f,i) => tone(f, 0.6, "triangle", 0.25, 0, i*0.22)); break;
+  }
+}
+
+// Фоновая музыка: музыкальная шкатулка. В бою с королём добавляются барабан и минорный бас.
+const MELODY = [659,784,1046,784, 659,784,1175,784, 698,880,1046,880, 784,988,1175,988];
+const BASS_CALM = [131,131,175,196], BASS_BOSS = [110,110,87,82];
+let musicStep = 0, musicNext = 0;
+function musicTick() {
+  if (!AC || !soundOn) return;
+  const boss = screen === "play" && G && G.king, paused = screen === "pause";
+  musicBus.gain.value += ((paused ? 0.12 : 0.32) - musicBus.gain.value)*0.3;
+  windGain.gain.value = G && G.blizzard > 0 && screen === "play" ? 0.16 : 0.05;
+  const dur = boss ? 0.2 : 0.3;
+  if (musicNext < AC.currentTime) musicNext = AC.currentTime + 0.05;
+  while (musicNext < AC.currentTime + 0.35) {
+    const d = musicNext - AC.currentTime, i = musicStep % 16, f = MELODY[i] * (boss && i % 8 >= 4 ? 0.945 : 1);
+    if (!boss || i % 2 === 0 || Math.random() < 0.5) {
+      tone(f, 0.55, "triangle", 0.2, 0, d, musicBus);          // шкатулка: основной тон и звонкий обертон
+      tone(f*2.005, 0.3, "sine", 0.06, 0, d, musicBus);
+    }
+    if (i % 4 === 0) tone((boss ? BASS_BOSS : BASS_CALM)[i/4], dur*4, "sine", 0.3, 0, d, musicBus);
+    if (boss && i % 4 === 0) { tone(120, 0.18, "sine", 0.5, 40, d, musicBus); }
+    if (boss && i % 4 === 2) { tone(240, 0.1, "square", 0.1, 120, d, musicBus); }
+    musicNext += dur; musicStep++;
+  }
+}
+addEventListener("pointerdown", audioInit);
+addEventListener("touchend", audioInit);
+addEventListener("click", audioInit);
+addEventListener("keydown", audioInit);
+
+// ===================== ТУТОРИАЛ =====================
+const TUTORIAL = {
+  tutorial:true, spawnGap:1, waves:[], dawn:{ start:99998, full:99999 }, hint:"",
+  river: { x1:195, x2:325 },
+  ice: { x1:965, x2:1095 },
+  drifts: [{ x:520, y:190, rx:90, ry:50 }, { x:760, y:610, rx:95, ry:48 }],
+  logs: [{ x1:430, y1:260, x2:430, y2:480 }]
+};
+const TUT_STEPS = [
+  { title:"Движение", text:"Ходи по полю клавишами W, A, S, D. Пройди немного в любую сторону.", check:t => t.moved >= 220 },
+  { title:"Снежок", text:"Левая кнопка мыши (ЛКМ) бросает снежок из Щелкунчика в сторону курсора. Перезарядка 0,5 секунды. Брось 3 снежка.", check:() => G.thrown >= 3 },
+  { title:"Башня и стена", text:"Правая кнопка мыши (ПКМ) строит ледяную башню. Построй две башни не дальше 180 пикселей друг от друга: между ними вырастет стена. Красный силуэт значит «здесь нельзя».", check:() => G.walls.length >= 1 },
+  { title:"Мыши", text:"Мыши идут к костру, грызут башни и стены на пути и кусают Щелкунчика, если он стоит перед ними. Обычная мышь умирает от 2 снежков. Убей её!",
+    enter:t => { spawnMouse({ side:"right", type:"normal" }); t.spawned = true; }, check:t => t.spawned && !G.mice.length },
+  { title:"Река", info:true, focus:() => ({ x:260, y:360, r:150 }),
+    text:"Мыши не могут перейти воду и кладут доску: первая мышь у берега делает это 2 секунды. Убей строителя, и доску начнёт класть следующая. Доска остаётся навсегда. Строить на воде и досках нельзя." },
+  { title:"Глубокий сугроб", info:true, focus:() => ({ x:520, y:190, r:110 }),
+    text:"Сугроб замедляет вдвое и Щелкунчика, и мышей. Мышей в сугробе удобно расстреливать." },
+  { title:"Лёд", info:true, focus:() => ({ x:1030, y:360, r:150 }),
+    text:"На замёрзшей реке или озере мыши бегут в полтора раза быстрее, а Щелкунчик скользит и не сразу останавливается." },
+  { title:"Упавшая ёлка", info:true, focus:() => ({ x:430, y:370, r:130 }),
+    text:"Упавшая ёлка перегораживает путь, и мышам приходится её прогрызать. Мыши-прыгуны перепрыгивают ёлки, башни и стены, но только один раз." },
+  { title:"Ров шахтёра", info:true, focus:() => ({ x:780, y:215, r:80 }),
+    text:"Мышь-шахтёр роет ров, из которого выходят новые мыши. Убей шахтёра, пока он копает, а готовый ров обвали снежками: нужно 7 урона. Попробуй сам!" },
+  { title:"Таяние льда", info:true, focus:() => ({ x:FIRE.x, y:FIRE.y, r:MELT.radius }),
+    text:"Рядом с костром лёд тает: башни и стены внутри этого круга исчезают за 10–15 секунд. Строй за его границей." }
+];
+function tutAdvance() {
+  const t = G.tut;
+  t.i++;
+  sfx("buy");
+  if (t.i >= TUT_STEPS.length) {
+    if (!save.tut) { save.tut = true; save.money += TUT_REWARD; G.earned = TUT_REWARD; store(); }
+    screen = "tutend"; sfx("win"); return;
+  }
+  if (TUT_STEPS[t.i].enter) TUT_STEPS[t.i].enter(t);
+}
+function updateTutorial() {
+  const t = G.tut, h = G.hero, step = TUT_STEPS[t.i];
+  t.moved += dist(h.x, h.y, t.last.x, t.last.y); t.last = { x:h.x, y:h.y };
+  if (!G.holes.length) G.holes.push({ x:780, y:215, hp:HOLE.hp, spawn:1e9, flash:0 });
+  G.fireHp = FIRE.maxHp; h.hp = PLAYER.hp;              // в туториале проиграть нельзя
+  if (step && !step.info && step.check(t)) tutAdvance();
+}
+
+// ===================== СПОСОБНОСТИ И МАГАЗИН =====================
+const ABILITIES = [
+  { id:"volley", name:"Снежный залп", short:"Залп", price:250, cooldown:12, key:"KeyQ",
+    desc:"Щелкунчик бросает 8 снежков сразу во все стороны." },
+  { id:"frost", name:"Мороз", short:"Мороз", price:300, cooldown:18, key:"KeyE",
+    radius:130, duration:3,
+    desc:"Замораживает мышей вокруг курсора на 3 секунды: они не ходят и не кусают." },
+  { id:"blizzard", name:"Метель", short:"Метель", price:400, cooldown:30, key:"KeyF",
+    duration:5, mouseSlow:2, heroSlow:1.5,
+    desc:"5 секунд метели: мыши идут в 2 раза медленнее, а Щелкунчик в 1,5 раза медленнее." }
+];
+const ability = id => ABILITIES.find(a => a.id === id);
+// Есть у игрока со старта
+const BASIC = [
+  { id:"ball", name:"Снежок", cooldown:BALL_COOLDOWN, key:"ЛКМ",
+    desc:"Щелкунчик бросает снежок в сторону курсора. 1 урон." },
+  { id:"wall", name:"Ледяная стена", cooldown:TOWER_COOLDOWN, key:"ПКМ",
+    desc:"Строит ледяную башню. Две башни рядом образуют стену." }
+];
+const WALL_UPGRADE = { price:500, hp:60 };   // прочные стены
+const BALL_UPGRADE = { price:500, every:5, damage:2 };
+// Скины Щелкунчика: меняют только внешний вид
+const SKINS = [
+  { id:"classic", name:"Классический", price:0,   desc:"Красный мундир, как в сказке.",
+    coat:"#b23a34", arms:"#8f2a2c", dark:"#2f3b5c", trim:"#e3b04b", fringe:"#c98f2e", plume:"#c9463c" },
+  { id:"ice",     name:"Ледяной",      price:300, desc:"Голубой мундир с серебром, под цвет снега и льда.",
+    coat:"#3a84b5", arms:"#2c668f", dark:"#1f4666", trim:"#dcebf2", fringe:"#9db9c9", plume:"#9fd8ee" },
+  { id:"forest",  name:"Ёлочный",      price:400, desc:"Зелёный мундир с красным султаном.",
+    coat:"#3d7352", arms:"#2e5a40", dark:"#4a3024", trim:"#e3b04b", fringe:"#c98f2e", plume:"#c9463c" },
+  { id:"royal",   name:"Королевский",  price:600, desc:"Фиолетовый мундир с золотом для победителя крыс.",
+    coat:"#6c4a93", arms:"#533673", dark:"#32224f", trim:"#f0c63f", fringe:"#c99a1e", plume:"#f4f1e8" },
+  // не продаётся: награда за победу над Крысиным королём
+  { id:"prince",  name:"Принц",        price:0,   desc:"Белый мундир с золотом и корона. Щелкунчик расколдован!", reward:true, crown:true,
+    coat:"#e9edf5", arms:"#c3cde0", dark:"#33508f", trim:"#f0c63f", fringe:"#c99a1e", plume:"#f4f1e8" }
+];
+// Карточки-подсказки: показываются один раз, когда игрок впервые видит этот вид мышей
+const MOUSE_INFO = {
+  normal: { name:"Обычная мышь", text:"Идёт к костру и грызёт всё на пути: башни, стены и самого Щелкунчика, если он стоит перед ней. Умирает от 2 снежков." },
+  fast:   { name:"Быстрая мышь", text:"Бежит вдвое быстрее обычной, но у неё всего 1 HP: хватит одного снежка. Метель и мороз хорошо её сдерживают." },
+  fat:    { name:"Толстая мышь", text:"Крепкая (6 HP) и медленная, но грызёт лёд втрое быстрее. Стена её не удержит надолго, поэтому бей издалека." },
+  helmet: { name:"Мышь в шлеме", text:"Первое попадание только сбивает шлем, даже сильный снежок снимает лишь 1 HP. Всего нужно 3 попадания." },
+  jumper: { name:"Мышь-прыгун", text:"Один раз перепрыгивает ёлку, башню или стену. Добивай её сразу после прыжка." },
+  miner:  { name:"Мышь-шахтёр", text:"Останавливается и 4 секунды роет ров. Убей её раньше! Готовый ров выпускает мышей, а чтобы его обвалить, нужно 7 урона." },
+  king:   { name:"Крысиный король", text:"Семь голов в коронах. Целься в светящуюся голову: корона слетит, и король будет оглушён. Остерегайся красных зон." }
+};
+const SAVE_KEY = "nutcracker-save";
+const START_MONEY = 3000;
+// Если поменять номер, у всех один раз сбросятся покупки и вернутся стартовые снежинки
+const SAVE_VER = 2;
+const save = { ver:SAVE_VER, money:START_MONEY, owned:{}, keys:{}, start:START_MONEY, ballUp:false, wallUp:false, skins:{ classic:true }, skin:"classic", seen:{}, tut:false };
+ABILITIES.forEach(a => save.keys[a.id] = a.key);
+try {
+  const d = JSON.parse(localStorage.getItem(SAVE_KEY));
+  // если стартовый баланс изменился, выдаём новый и тем, кто уже играл
+  if (d && d.ver !== SAVE_VER) { Object.assign(save.keys, d.keys); Object.assign(save.seen, d.seen); store(); }   // сброс покупок
+  else if (d) { save.money = d.start === START_MONEY ? d.money : START_MONEY; save.ballUp = !!d.ballUp; save.wallUp = !!d.wallUp; save.tut = !!d.tut; Object.assign(save.owned, d.owned); Object.assign(save.skins, d.skins); Object.assign(save.seen, d.seen);
+    if (SKINS.some(k => k.id === d.skin) && save.skins[d.skin]) save.skin = d.skin; Object.assign(save.keys, d.keys); }
+} catch (e) {}
+function store() { try { localStorage.setItem(SAVE_KEY, JSON.stringify(save)); } catch (e) {} }
+
+let binding = null;   // способность, для которой сейчас выбирают клавишу
+
+const SHOP = { visible:3, step:350 };
+let shopPos = 0, shopView = 0, swipeFrom = null;   // выбранная и плавно догоняющая позиция
+let shopTab = "abilities";                         // abilities | skins
+const shopItems = () => shopTab === "skins" ? SKINS : [...BASIC, ...ABILITIES];
+function openTab(tab) {
+  shopTab = tab; shopPos = shopView = 0; binding = null;
+}
+// покупает скин, а уже купленный надевает
+function takeSkin(k) {
+  if (!save.skins[k.id]) {
+    if (k.reward) return;
+    if (save.money < k.price) return;
+    save.money -= k.price;
+    save.skins[k.id] = true;
+  }
+  save.skin = k.id;
+  sfx("buy");
+  store();
+}
+function scrollShop(dir) {
+  const max = shopItems().length - SHOP.visible;
+  shopPos = Math.max(0, Math.min(max, shopPos + dir));
+  binding = null;
+}
+
+function buy(a) {
+  if (save.owned[a.id] || save.money < a.price) return;
+  save.money -= a.price;
+  save.owned[a.id] = true;
+  sfx("buy");
+  store();
+}
+
+function upgradeWall() {
+  if (save.wallUp || save.money < WALL_UPGRADE.price) return;
+  save.money -= WALL_UPGRADE.price;
+  save.wallUp = true;
+  sfx("buy");
+  store();
+}
+const wallMax = () => save.wallUp ? WALL_UPGRADE.hp : WALL.hp;
+
+function upgradeBall() {
+  if (save.ballUp || save.money < BALL_UPGRADE.price) return;
+  save.money -= BALL_UPGRADE.price;
+  save.ballUp = true;
+  sfx("buy");
+  store();
+}
+
+const allowedKey = code => /^(Key[A-Z]|Digit[0-9]|Space|ShiftLeft)$/.test(code) && !/^Key[WASDM]$/.test(code);
+const keyName = code => code === "Space" ? "Пробел" : code === "ShiftLeft" ? "Shift" : code.replace(/^(Key|Digit)/, "");
+
+function bindKey(id, code) {
+  if (!allowedKey(code)) return false;
+  // если клавиша занята другой способностью, меняем их местами
+  for (const a of ABILITIES) if (a.id !== id && save.keys[a.id] === code) save.keys[a.id] = save.keys[id];
+  save.keys[id] = code;
+  store();
+  return true;
+}
+
+function useAbility(id) {
+  if (G.level.tutorial) return false;          // в туториале способностей нет
+  const a = ability(id);
+  if (!save.owned[id] || G.abilityCd[id] > 0) return false;
+  if (id === "volley") {
+    for (let i = 0; i < 8; i++) {
+      const ang = i * Math.PI/4;
+      G.balls.push({ x:G.hero.x, y:G.hero.y, vx:Math.cos(ang)*BALL.speed, vy:Math.sin(ang)*BALL.speed, damage:1 });
+    }
+  } else if (id === "frost") {
+    const ap = aimPt();
+    for (const m of G.mice) if (dist(m.x,m.y,ap.x,ap.y) <= a.radius) m.frozen = a.duration;
+    const k = G.king;     // короля мороз держит только 1 секунду
+    if (k && dist(k.x,k.y,ap.x,ap.y) <= a.radius + KING_TYPE.r) { k.frozen = 1; k.dash = null; }
+    G.frostFx = { x:ap.x, y:ap.y, life:0.6 };
+    burst(ap.x, ap.y, 30, "#bfe8ff");
+  } else if (id === "blizzard") {
+    G.blizzard = a.duration;
+  }
+  sfx(id);
+  G.abilityCd[id] = a.cooldown;
+  return true;
+}
+
+// Ширина строки способностей: снежок, башня и купленные способности
+const inTutorial = () => !!(G && G.level && G.level.tutorial);
+const panelWidth = () => 312 + ABILITIES.filter(a => save.owned[a.id] && !inTutorial()).length * 130;
+
+// ===================== ХОЛСТ =====================
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let pixel = 1;
+
+function resize() {
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  const dpr = window.devicePixelRatio || 1;
+  canvas.style.width = (W * k) + "px";
+  canvas.style.height = (H * k) + "px";
+  canvas.width = Math.round(W * k * dpr);
+  canvas.height = Math.round(H * k * dpr);
+  pixel = k * dpr;
+}
+addEventListener("resize", resize);
+resize();
+
+// ===================== СОСТОЯНИЕ =====================
+let screen = "lang";   // lang | menu | shop | levels | play | pause | win | lose
+let G = null;          // текущий уровень
+let clock = 0;
+let buttons = [];
+const mouse = { x:W/2, y:H/2 };
+const keys = new Set();
+
+const rand = (a,b) => a + Math.random() * (b - a);
+const dist = (ax,ay,bx,by) => Math.hypot(ax-bx, ay-by);
+
+function segDist(px,py,ax,ay,bx,by) {
+  const dx = bx-ax, dy = by-ay;
+  const len = dx*dx + dy*dy;
+  const t = len ? Math.max(0, Math.min(1, ((px-ax)*dx + (py-ay)*dy) / len)) : 0;
+  return Math.hypot(px - (ax+dx*t), py - (ay+dy*t));
+}
+
+function startLevel(i) {
+  const L = typeof i === "object" ? i : LEVELS[i];
+  const queue = [];
+  L.waves.forEach((w, wi) => {
+    // виды мышей внутри волны идут вперемешку
+    const types = Object.entries(w.mix || { [w.type]:w.count })
+      .flatMap(([type,n]) => Array.from({length:n}, (_,k) => ({ type, order:(k+0.5)/n })))
+      .sort((a,b) => a.order - b.order);
+    // равномерно перемешиваем мышей из-за реки и с других сторон
+    const others = L.river ? ["right","top","bottom"] : ["right","top","left","bottom"];
+    const count = types.length, left = w.left || 0;
+    let o = Math.floor(Math.random()*others.length);
+    types.forEach((m, n) => {
+      const overRiver = Math.floor((n+1)*left/count) > Math.floor(n*left/count);
+      const side = overRiver ? "left" : others[o++ % others.length];
+      queue.push({ t: w.t + n*L.spawnGap, side, type:m.type, wave:wi+1 });
+    });
+  });
+  queue.sort((a,b) => a.t - b.t);
+  G = {
+    index:i, level:L, time:0, fireHp:FIRE.maxHp, queue, wave:0,
+    mice:[], tips:[], tut:null, king:null, kingState:0, fallen:[], finale:null, shake:0, banner:null, reward:false, holes:[], logs:(L.logs || []).map(l => ({ ...l, hp:LOG.hp })), balls:[], towers:[], walls:[], planks:[], parts:[],
+    builder:null, ballCd:0, towerCd:0, towerLimit:TOWER.max, winDawn:0, thrown:0, abilityCd:{}, blizzard:0, frostFx:null,
+    ground:makeGround(L), hero:{ vx:0, vy:0, x:FIRE.x, y:FIRE.y+140, hp:PLAYER.hp, flash:0, step:0, moving:false }, loseText:""
+  };
+  if (L.tutorial) {
+    G.planks = [{ y:520 }];
+    G.holes = [{ x:780, y:215, hp:HOLE.hp, spawn:1e9, flash:0 }];
+    G.tut = { i:0, moved:0, last:{ x:G.hero.x, y:G.hero.y }, spawned:false };
+  }
+  screen = "play";
+  G.intro = 3; screen = "intro";     // заставка с номером и названием уровня
+}
+
+const LEVEL_NAMES = ["Первая ночь", "Сугробы и лёд", "Упавшие ёлки", "Карагандинская шахта", "Бал Крысиного короля"];
+
+function spawnMouse(s) {
+  const t = MOUSE_TYPES[s.type];
+  const river = G.level.river;
+  let x, y;
+  if (s.side === "left")        { x = -20;  y = river && river.y1 ? rand(river.y1+70, river.y2-70) : rand(90, 640); }
+  else if (s.side === "right")  { x = W+20; y = rand(80, 660); }
+  else if (s.side === "top")    { x = rand((river ? river.x2 : 0)+80, W-60); y = -20; }
+  else                          { x = rand((river ? river.x2 : 0)+80, W-60); y = H+20; }
+  G.mice.push({
+    x, y, type:t, hp:t.hp, angle:Math.atan2(FIRE.y-y, FIRE.x-x),
+    state: (river && x < river.x1) ? "bank" : "walk",
+    plank:null, build:0, jumps:t.jumps || 0, jump:null, dug:false, dig:0, digAt:rand(250,300), cd:0, frozen:0, flash:0, phase:rand(0,6), action:"move"
+  });
+}
+
+// ===================== БАШНИ И СТЕНЫ =====================
+function wallCount(t) { return G.walls.filter(w => w.a === t || w.b === t).length; }
+
+function wallAllowed(a, b) {
+  const r = G.level.river;
+  if (dist(a.x,a.y,b.x,b.y) > WALL.maxDist) return false;
+  for (let k = 0; k <= 1; k += 0.05)                                   // через воду нельзя
+    if (inWater(a.x + (b.x-a.x)*k, a.y + (b.y-a.y)*k)) return false;
+  if (segDist(FIRE.x,FIRE.y,a.x,a.y,b.x,b.y) < FIRE.r + WALL.half) return false; // через костёр нельзя
+  return true;
+}
+
+function wallPartners(p) {
+  const list = G.towers
+    .filter(t => wallCount(t) < WALL.perTower && wallAllowed(p, t))
+    .sort((a,b) => dist(p.x,p.y,a.x,a.y) - dist(p.x,p.y,b.x,b.y));
+  return list.slice(0, WALL.perTower);
+}
+
+function placeError(x, y) {
+  const R = TOWER.r, r = G.level.river;
+  if (x < R || x > W-R || y < R+56 || y > H-R) return "Слишком близко к краю";
+  if (x-R < panelWidth()+8 && y-R < 104) return "Здесь панель способностей";
+  if (G.towers.length >= G.towerLimit) return "Башни закончились";
+  if (G.planks.some(p => x+R > r.x1-PLANK.over && x-R < r.x2+PLANK.over && Math.abs(y-p.y) < R+PLANK.half))
+    return "Нельзя строить на доске";
+  if (inWater(x, y, R)) return "Нельзя строить на воде";
+  if (G.king && dist(x,y,G.king.x,G.king.y) < R+KING_TYPE.r) return "Здесь стоит король";
+  if (G.logs.some(l => segDist(x,y,l.x1,l.y1,l.x2,l.y2) < R+LOG.half)) return "Нельзя строить на ёлке";
+  if (G.holes.some(h => dist(x,y,h.x,h.y) < R+HOLE.r)) return "Нельзя строить на рве";
+  if (dist(x,y,FIRE.x,FIRE.y) < FIRE.r + R) return "Нельзя строить на костре";
+  if (G.towers.some(t => dist(x,y,t.x,t.y) < R*2)) return "Здесь уже стоит башня";
+  return null;
+}
+
+function buildTower(x, y) {
+  if (G.towerCd > 0 || placeError(x,y)) return false;
+  const tower = { x, y, hp:TOWER.hp };
+  for (const other of wallPartners(tower)) G.walls.push({ a:tower, b:other, hp:wallMax(), max:wallMax() });
+  G.towers.push(tower);
+  G.towerCd = TOWER.cooldown;
+  sfx("build");
+  burst(x, y, 16, "#d8f4ff");
+  return true;
+}
+
+const towerMelts = t => dist(t.x,t.y,FIRE.x,FIRE.y) < MELT.radius;
+const wallMelts = (a,b) => segDist(FIRE.x,FIRE.y,a.x,a.y,b.x,b.y) < MELT.radius;
+
+// Сколько секунд тает целая постройка на расстоянии d от огня
+function meltTime(d) {
+  const closeness = Math.max(0, Math.min(1, (MELT.radius-d) / (MELT.radius-MELT.near)));
+  return MELT.farTime - (MELT.farTime-MELT.nearTime) * closeness;
+}
+
+function meltIce(dt) {
+  const drip = (x,y) => {
+    if (Math.random() < dt*6) G.parts.push({ x:x+rand(-14,14), y, vx:0, vy:rand(30,60), life:0.5, color:"#4fc3f7" });
+  };
+  for (const t of G.towers) if (towerMelts(t)) { t.hp -= TOWER.hp / meltTime(dist(t.x,t.y,FIRE.x,FIRE.y)) * dt; drip(t.x, t.y+8); }
+  for (const w of G.walls) if (wallMelts(w.a,w.b)) { w.hp -= w.max / meltTime(segDist(FIRE.x,FIRE.y,w.a.x,w.a.y,w.b.x,w.b.y)) * dt; drip((w.a.x+w.b.x)/2, (w.a.y+w.b.y)/2); }
+}
+
+function throwBall(x, y) {
+  if (G.ballCd > 0) return false;
+  const h = G.hero;
+  const dx = x - h.x, dy = y - h.y;
+  const d = Math.hypot(dx,dy);
+  if (d < 1) return false;
+  G.thrown++;
+  const strong = save.ballUp && G.thrown % BALL_UPGRADE.every === 0;
+  G.balls.push({ x:h.x, y:h.y, vx:dx/d*BALL.speed, vy:dy/d*BALL.speed, damage:strong ? BALL_UPGRADE.damage : 1, aim:{ x, y } });
+  G.ballCd = BALL.cooldown;
+  sfx("throw");
+  return true;
+}
+
+function burst(x, y, n, color) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI*2), s = rand(30, 140);
+    G.parts.push({ x, y, vx:Math.cos(a)*s, vy:Math.sin(a)*s, life:rand(0.25,0.6), color });
+  }
+}
+
+// ===================== МЕСТНОСТЬ =====================
+const inEllipse = (x, y, e) => ((x-e.x)/e.rx)**2 + ((y-e.y)/e.ry)**2 < 1;
+const inDrift = (x, y) => (G.level.drifts || []).some(d => inEllipse(x,y,d));
+const onIce = (x, y) => (!!G.level.lake && inEllipse(x, y, G.level.lake)) ||
+                        (!!G.level.ice && x > G.level.ice.x1 && x < G.level.ice.x2);
+// открытая вода: река во всю высоту или озеро с границами y1..y2
+function inWater(x, y, pad) {
+  const r = G.level.river, p = pad || 0;
+  return !!r && x > r.x1-p && x < r.x2+p && y > (r.y1 || 0)-p && y < (r.y2 || H)+p;
+}
+// множитель скорости мыши в этой точке
+const mouseGround = (x, y) => inDrift(x,y) ? 1/SNOW_SLOW : onIce(x,y) ? ICE_BOOST : 1;
+
+// ===================== ЩЕЛКУНЧИК =====================
+// Через реку можно пройти только по доске, сквозь костёр пройти нельзя.
+// Свои башни и стены он проходит свободно.
+function heroBlocked(x, y) {
+  const h = G.hero, r = G.level.river;
+  if (x < PLAYER.r || x > W-PLAYER.r || y < 100 || y > H-20) return true;
+  if (inWater(x, y, 8) && !G.planks.some(p => Math.abs(y-p.y) <= PLANK.half)) return true;
+  const next = dist(x,y,FIRE.x,FIRE.y);
+  return next < FIRE.r && next < dist(h.x,h.y,FIRE.x,FIRE.y);
+}
+
+function updateHero(dt) {
+  const h = G.hero;
+  let dx = (keys.has("KeyD") ? 1 : 0) - (keys.has("KeyA") ? 1 : 0);
+  let dy = (keys.has("KeyS") ? 1 : 0) - (keys.has("KeyW") ? 1 : 0);
+  if (Math.hypot(joy.x, joy.y) > 0.15) { dx = joy.x; dy = joy.y; }   // сенсорный джойстик, скорость зависит от наклона
+  h.flash = Math.max(0, h.flash - dt);
+  let speed = PLAYER.speed / (G.blizzard > 0 ? ability("blizzard").heroSlow : 1);
+  if (inDrift(h.x,h.y)) speed /= SNOW_SLOW;
+  const len = Math.max(1, Math.hypot(dx,dy));
+  const wantX = dx/len*speed, wantY = dy/len*speed;
+  // на льду скорость меняется постепенно, поэтому Щелкунчик скользит
+  const grip = onIce(h.x,h.y) ? Math.min(1, ICE_GRIP*dt) : 1;
+  h.vx += (wantX - h.vx)*grip;
+  h.vy += (wantY - h.vy)*grip;
+  h.moving = Math.hypot(h.vx,h.vy) > 8;
+  if (!h.moving && !dx && !dy) { h.vx = h.vy = 0; return; }
+  if (!heroBlocked(h.x + h.vx*dt, h.y)) h.x += h.vx*dt; else h.vx = 0;
+  if (!heroBlocked(h.x, h.y + h.vy*dt)) h.y += h.vy*dt; else h.vy = 0;
+  h.step += dt*14;
+}
+
+// Мышь не гонится за Щелкунчиком, а кусает, только если он вплотную впереди неё
+function biteHero(m, dirX, dirY, dt) {
+  const h = G.hero, dx = h.x - m.x, dy = h.y - m.y, d = Math.hypot(dx,dy);
+  if (d > m.type.r + PLAYER.r + 2) return false;
+  if (dx*dirX + dy*dirY < d * Math.hypot(dirX,dirY) * 0.5) return false;   // конус 60 градусов в каждую сторону
+  if (m.cd <= 0) {                 // кусает отдельными ударами
+    h.hp -= m.type.heroDmg;
+    h.flash = 0.2; sfx("hurt");
+    m.cd = m.type.hitEvery;
+  }
+  m.angle = Math.atan2(dy,dx);
+  m.action = "attack";
+  return true;
+}
+
+// ===================== МЫШИ =====================
+// Все преграды: башни, стены и упавшие ёлки, с расстоянием до них
+function obstacles() {
+  return [
+    ...G.towers.map(o => ({ o, size:TOWER.r,   d:(x,y) => dist(x,y,o.x,o.y) })),
+    ...G.walls.map(o =>  ({ o, size:WALL.half, d:(x,y) => segDist(x,y,o.a.x,o.a.y,o.b.x,o.b.y) })),
+    ...G.logs.map(o =>   ({ o, size:LOG.half,  d:(x,y) => segDist(x,y,o.x1,o.y1,o.x2,o.y2) }))
+  ];
+}
+
+// Прыгун ищет за преградой свободное место
+function startJump(m, ux, uy) {
+  const list = obstacles(), body = m.type.r*0.8;
+  for (let d = 40; d <= 200; d += 5) {
+    const x = m.x + ux*d, y = m.y + uy*d;
+    if (inWater(x,y)) return false;
+    if (list.every(k => k.d(x,y) >= k.size + body + 2)) {
+      m.jumps--;
+      m.jump = { t:0, x0:m.x, y0:m.y, x1:x, y1:y };
+      return true;
+    }
+  }
+  return false;
+}
+
+// Идём к точке. Если мешает преграда, грызём её (прыгун сначала прыгает).
+function moveMouse(m, tx, ty, dt) {
+  const dx = tx - m.x, dy = ty - m.y, d = Math.hypot(dx,dy);
+  if (d < 0.5) return true;
+  if (biteHero(m, dx, dy, dt)) return false;
+  m.angle = Math.atan2(dy,dx);
+  const speed = m.type.speed * mouseGround(m.x,m.y) / (G.blizzard > 0 ? m.type.blizzardSlow || ability("blizzard").mouseSlow : 1);
+  const step = Math.min(d, speed * dt);
+  const nx = m.x + dx/d*step, ny = m.y + dy/d*step;
+  const body = m.type.r * 0.8;
+  const hit = obstacles().find(k => {
+    const next = k.d(nx,ny);
+    return next < k.size + body && next < k.d(m.x,m.y);
+  });
+  if (hit) {
+    if (m.jumps > 0 && startJump(m, dx/d, dy/d)) return false;
+    if (m.cd <= 0) {
+      hit.o.hp -= m.type.gnaw;
+      m.cd = G.towers.includes(hit.o) ? m.type.towerGnawEvery : m.type.gnawEvery;
+    }
+    m.action = "gnaw";
+    return false;
+  }
+  m.x = nx; m.y = ny;
+  m.action = "move";
+  return step >= d;
+}
+
+function nearestPlank(m) {
+  let best = null;
+  for (const p of G.planks) if (!best || Math.abs(p.y-m.y) < Math.abs(best.y-m.y)) best = p;
+  return best;
+}
+
+function updateMouse(m, dt) {
+  const r = G.level.river;
+  m.flash = Math.max(0, m.flash - dt);
+  if (m.frozen > 0) {             // замороженная мышь ничего не делает
+    m.frozen -= dt;
+    m.action = "wait";
+    return;
+  }
+  m.cd = Math.max(0, m.cd - dt);
+  m.phase += dt * 10;
+
+  if (m.jump) {
+    const j = m.jump;
+    j.t = Math.min(1, j.t + dt/JUMP_TIME);
+    m.x = j.x0 + (j.x1-j.x0)*j.t; m.y = j.y0 + (j.y1-j.y0)*j.t;
+    m.action = "move";
+    if (j.t >= 1) m.jump = null;
+    return;
+  }
+  // шахтёр, подойдя достаточно близко, останавливается и роет
+  if (m.type.miner && !m.dug && m.state === "walk" && dist(m.x,m.y,FIRE.x,FIRE.y) <= m.digAt &&
+      G.holes.length < HOLE.max && !inWater(m.x,m.y,HOLE.r)) {
+    m.action = "dig";
+    m.dig += dt;
+    if (Math.random() < dt*10) burst(m.x, m.y, 1, "#6b5138");
+    if (m.dig >= HOLE.digTime) {
+      m.dug = true;
+      G.holes.push({ x:m.x, y:m.y, hp:HOLE.hp, spawn:2, flash:0 });
+      sfx("dig"); burst(m.x, m.y, 24, "#6b5138");
+    }
+    return;
+  }
+
+  if (m.state === "bank") {
+    const bankX = r.x1 - PLANK.over;
+    const near = nearestPlank(m);
+    if (near && (Math.abs(near.y - m.y) <= PLANK.near || m.plank === near)) {
+      m.plank = near;
+      if (moveMouse(m, bankX, near.y, dt)) m.state = "cross";
+    } else if (m.x < bankX - 0.5) {
+      moveMouse(m, bankX, m.y, dt);
+    } else if (!G.builder && G.planks.length < (r.maxPlanks || PLANK.max)) {
+      G.builder = m; m.state = "build"; m.build = 0; m.angle = 0;
+    } else if (near) {
+      m.plank = near;
+    } else {
+      m.action = "wait";
+    }
+  } else if (m.state === "build") {
+    m.action = "build";
+    m.build += dt;
+    if (m.build >= PLANK.time) {
+      const plank = { y:m.y };
+      G.planks.push(plank);
+      G.builder = null;
+      m.plank = plank; m.state = "cross";
+      sfx("plank");
+      burst(r.x1, m.y, 10, "#c99a62");
+    }
+  } else if (m.state === "cross") {
+    const endX = r.x2 + PLANK.over;
+    if (moveMouse(m, endX, m.plank.y, dt)) m.state = "walk";
+  } else {
+    if (dist(m.x,m.y,FIRE.x,FIRE.y) <= FIRE.r + m.type.r*0.7) {
+      if (biteHero(m, FIRE.x-m.x, FIRE.y-m.y, dt)) return;
+      m.angle = Math.atan2(FIRE.y-m.y, FIRE.x-m.x);
+      m.action = "attack";
+      if (m.cd <= 0) {
+        G.fireHp -= m.type.fireDmg;
+        m.cd = m.type.hitEvery;
+        sfx("fire"); burst(FIRE.x, FIRE.y, 5, "#ffb300");
+      }
+    } else {
+      moveMouse(m, FIRE.x, FIRE.y, dt);
+    }
+  }
+}
+
+// ===================== РВЫ =====================
+function updateHoles(dt) {
+  for (const h of G.holes) {
+    h.flash = Math.max(0, h.flash - dt);
+    h.spawn -= dt;
+    if (h.spawn <= 0) {
+      h.spawn = HOLE.spawnEvery;
+      spawnMouse({ side:"right", type:"normal" });
+      Object.assign(G.mice[G.mice.length-1], { x:h.x, y:h.y, state:"walk" });
+    }
+  }
+}
+
+// ===================== КРЫСИНЫЙ КОРОЛЬ =====================
+// Семь голов в коронах. Корона слетает, когда набрано crownHp очков урона.
+const KING = { crowns:7, crownHp:28, aimBonus:3, stun:4, warn:1.2, tailRadius:170, dashLen:170,
+               dashTime:0.45, attackDmg:20, knockback:170 };
+const KING_TYPE = { speed:5, r:52, gnaw:2, gnawEvery:0.15, towerGnawEvery:0.15,
+                    fireDmg:3, heroDmg:15, hitEvery:2.5, blizzardSlow:1.3 };
+const FINALE_TIME = 6;
+const WIN_REWARD = 1000;
+// Снежинки за прохождение: по номеру уровня (туториал даёт награду один раз)
+const LEVEL_REWARD = [300, 300, 400, 500, 700];
+const TUT_REWARD = 200;
+
+function spawnKing() {
+  G.king = {
+    x:FIRE.x, y:215, type:KING_TYPE, cd:0, jumps:0, angle:Math.PI/2, action:"move",
+    crowns:[true,true,true,true,true,true,true], glow:3, points:0, phase:1,
+    stun:4, frozen:0, flash:0, step:0, tele:null, dash:null,
+    timers:{ summon:4, tail:7, dash:10 }
+  };
+  burst(FIRE.x, 215, 50, "#6b5138");
+  sfx("roar");
+  showTip("king");
+  banner("Крысиный король! Целься в светящуюся голову");
+}
+
+// Ставит игру на паузу и показывает карточку нового вида мышей
+function showTip(type) {
+  if (save.seen[type]) return;
+  save.seen[type] = true; store();
+  G.tips.push(type);
+  if (screen === "play") screen = "tip";
+}
+function nextTip() {
+  G.tips.shift();
+  if (!G.tips.length) screen = "play";
+}
+
+function banner(str) { G.banner = { str, life:4 }; }
+const headPos = (k, i) => ({ x:k.x + (i-3)*23, y:k.y - 52 - (1 - ((i-3)/3)**2)*24 });
+const crownsLeft = k => k.crowns.filter(Boolean).length;
+
+// Попадание снежка по королю. Точный бросок в светящуюся голову стоит втрое дороже.
+function hitKing(b, ox, oy) {
+  const k = G.king;
+  const near = (x, y, r) => segDist(x,y,ox,oy,b.x,b.y) < r + BALL.r;
+  if (!near(k.x, k.y-8, KING_TYPE.r) && !k.crowns.some((c,i) => { const h = headPos(k,i); return near(h.x,h.y,12); })) return false;
+  const head = headPos(k, k.glow);
+  const aimed = !!b.aim && dist(b.aim.x, b.aim.y, head.x, head.y - 6) < 26;
+  k.points += b.damage * (aimed ? KING.aimBonus : 1) * (k.stun > 0 ? 2 : 1);
+  k.flash = 0.12;
+  burst(aimed ? head.x : b.x, aimed ? head.y : b.y, aimed ? 14 : 6, aimed ? "#ffe066" : "#ffffff");
+  if (k.points >= KING.crownHp) knockCrown(k);
+  return true;
+}
+
+function knockCrown(k) {
+  const head = headPos(k, k.glow);
+  k.crowns[k.glow] = false;
+  sfx("crown");
+  k.points = 0;
+  G.fallen.push({ x:head.x, y:head.y, vx:rand(-90,90), t:0, floor:Math.min(H-30, k.y + rand(50,90)) });
+  const left = crownsLeft(k);
+  if (!left) { startFinale(); return; }
+  const alive = k.crowns.map((c,i) => c ? i : -1).filter(i => i >= 0);
+  k.glow = alive[Math.floor(Math.random()*alive.length)];
+  // оглушён и отброшен от костра
+  const a = Math.atan2(k.y-FIRE.y, k.x-FIRE.x);
+  k.x = Math.max(90, Math.min(W-90, k.x + Math.cos(a)*KING.knockback));
+  k.y = Math.max(200, Math.min(H-60, k.y + Math.sin(a)*KING.knockback));
+  k.stun = KING.stun; k.tele = null; k.dash = null;
+  const phase = left >= 5 ? 1 : left >= 3 ? 2 : 3;
+  if (phase !== k.phase) {
+    k.phase = phase;
+    if (phase === 2) banner("Король в ярости! Уходи из красных зон");
+    if (phase === 3) {
+      G.fireHp = Math.max(10, G.fireHp - 25);
+      banner("Ледяная тьма! Добей его, пока горит костёр");
+    }
+  } else banner("Корона сбита! Осталось: " + left);
+}
+
+function hurtHero(dmg) { G.hero.hp -= dmg; G.hero.flash = 0.3; sfx("hurt"); }
+
+function tailStrike(k) {
+  for (const t of G.towers) if (dist(k.x,k.y,t.x,t.y) < KING.tailRadius) t.hp = 0;
+  for (const w of G.walls) if (segDist(k.x,k.y,w.a.x,w.a.y,w.b.x,w.b.y) < KING.tailRadius) w.hp = 0;
+  if (dist(k.x,k.y,G.hero.x,G.hero.y) < KING.tailRadius) hurtHero(KING.attackDmg);
+  burst(k.x, k.y, 60, "#e3eefc");
+  sfx("slam");
+  G.shake = 0.4;
+}
+
+function updateDash(k, dt) {
+  const d = k.dash;
+  const step = KING.dashLen / KING.dashTime * dt;
+  const nx = k.x + d.ux*step, ny = k.y + d.uy*step;
+  // стена или башня на пути останавливает рывок и оглушает короля
+  const block = obstacles().find(o => o.d(nx,ny) < o.size + 34 && o.d(nx,ny) < o.d(k.x,k.y));
+  if (block) {
+    block.o.hp = 0; k.dash = null; k.stun = 2;
+    banner("Король врезался в лёд и оглушён!");
+    return;
+  }
+  if (dist(nx,ny,FIRE.x,FIRE.y) > FIRE.r + 30) { k.x = nx; k.y = ny; } else d.left = 0;
+  if (!d.hit && dist(k.x,k.y,G.hero.x,G.hero.y) < KING_TYPE.r + PLAYER.r) { hurtHero(KING.attackDmg); d.hit = true; }
+  d.left -= step;
+  if (d.left <= 0) k.dash = null;
+}
+
+function updateKing(dt) {
+  const k = G.king;
+  k.flash = Math.max(0, k.flash - dt);
+  if (k.frozen > 0) { k.frozen -= dt; return; }
+  if (k.stun > 0) { k.stun -= dt; return; }
+  k.cd = Math.max(0, k.cd - dt);
+  k.step += dt*4;
+  if (k.dash) { updateDash(k, dt); return; }
+  if (k.tele) {                        // замах с предупреждением
+    k.tele.t -= dt;
+    if (k.tele.t <= 0) {
+      if (k.tele.type === "tail") tailStrike(k);
+      else k.dash = { ux:k.tele.ux, uy:k.tele.uy, left:KING.dashLen, hit:false };
+      k.tele = null;
+    }
+    return;
+  }
+
+  const t = k.timers;
+  t.summon -= dt;
+  if (t.summon <= 0) {
+    t.summon = [11, 14, 16][k.phase-1];
+    const squad = [["normal","normal","normal","fast"], ["normal","fast","helmet"], ["normal","fast","helmet"]][k.phase-1];
+    squad.forEach((type,i) => {
+      spawnMouse({ side:"right", type });
+      const x = k.x + (i - (squad.length-1)/2)*46, y = k.y + 55;
+      Object.assign(G.mice[G.mice.length-1], { x, y, state:"walk" });
+      burst(x, y, 6, "#6b5138");
+    });
+  }
+  const atFire = dist(k.x,k.y,FIRE.x,FIRE.y) <= FIRE.r + 42;
+  if (k.phase >= 2) {
+    t.tail -= dt; t.dash -= dt;
+    if (t.tail <= 0) { t.tail = 10; sfx("warn"); k.tele = { type:"tail", t:KING.warn }; return; }
+    if (t.dash <= 0 && !atFire) {
+      t.dash = 12; sfx("warn");
+      const d = dist(k.x,k.y,FIRE.x,FIRE.y);
+      k.tele = { type:"dash", t:KING.warn, ux:(FIRE.x-k.x)/d, uy:(FIRE.y-k.y)/d };
+      return;
+    }
+  }
+  if (atFire) {
+    if (biteHero(k, FIRE.x-k.x, FIRE.y-k.y, dt)) return;
+    if (k.cd <= 0) { G.fireHp -= KING_TYPE.fireDmg; k.cd = KING_TYPE.hitEvery; sfx("fire"); burst(FIRE.x, FIRE.y, 12, "#ffb300"); }
+  } else moveMouse(k, FIRE.x, FIRE.y, dt);
+}
+
+// ===================== ФИНАЛ =====================
+function startFinale() {
+  const k = G.king;
+  G.finale = { t:0, next:0, x:k.x, y:k.y };
+  for (const m of G.mice) burst(m.x, m.y, 12, "#8a8f9c");   // мыши разбегаются
+  G.mice = []; G.holes = []; G.queue = []; G.king = null; G.builder = null;
+  G.blizzard = 0; G.shake = 0.8;
+  burst(k.x, k.y, 90, "#c9b8d8");
+  // награда выдаётся только за первую победу над королём
+  if (!save.skins.prince) {
+    save.money += WIN_REWARD;
+    save.skins.prince = true;
+    G.reward = true;
+    store();
+  }
+  G.earned = LEVEL_REWARD[G.index] + (G.reward ? WIN_REWARD : 0);   // за уровень и, при первой победе, награда за короля
+  save.money += LEVEL_REWARD[G.index]; store();
+  banner("Крысиный король повержен!");
+}
+
+function updateFinale(dt) {
+  const f = G.finale;
+  f.t += dt; f.next -= dt;
+  G.winDawn = Math.min(1, G.winDawn + dt*0.3);
+  if (f.next <= 0) {                    // салют
+    f.next = 0.35;
+    const x = rand(180, W-180), y = rand(130, 360), color = ["#ff5252","#ffd740","#69f0ae","#40c4ff","#e040fb"][Math.floor(rand(0,5))];
+    sfx("firework"); burst(x, y, 45, color); burst(x, y, 20, "#ffffff");
+  }
+  if (f.t >= FINALE_TIME) screen = "win";
+}
+
+function updateEffects(dt) {
+  for (const p of G.parts) { p.x += p.vx*dt; p.y += p.vy*dt; p.life -= dt; }
+  G.parts = G.parts.filter(p => p.life > 0);
+  for (const c of G.fallen) {           // сбитые короны падают и катятся по снегу
+    c.t += dt;
+    if (c.y < c.floor) { c.y += (60 + c.t*500)*dt; c.x += c.vx*dt; }
+  }
+  G.shake = Math.max(0, G.shake - dt);
+  if (G.banner && (G.banner.life -= dt) <= 0) G.banner = null;
+}
+
+// ---------- рисование ----------
+function drawCrown(c, x, y, s, angle) {
+  c.save(); c.translate(x,y); c.rotate(angle || 0); c.scale(s,s);
+  sketch(c, [[-10,5],[-11,-8],[-5,-2],[0,-11],[5,-2],[11,-8],[10,5]], "#f0c63f", {sharp:true, lw:1.5, j:0.3, seed:201});
+  ellipse(c, 0, 1, 2.2, 2.2, "#c9463c");
+  c.restore();
+}
+
+function drawKing(k) {
+  k = k || G.king;
+  const bob = k.stun > 0 || k.frozen > 0 ? 0 : Math.sin(k.step*2)*2;
+  const fur = k.flash > 0 ? "#ffffff" : "#6d6270";
+  ellipse(ctx, k.x, k.y+50, 72, 16, "rgba(30,30,70,0.35)");
+  ctx.save(); ctx.translate(k.x, k.y + bob);
+  const wag = Math.sin(k.step)*10;
+  stroke(ctx, [35,30, 85,55+wag, 92,15, 96,-18-wag, 72,-14], INK, 11);
+  stroke(ctx, [35,30, 85,55+wag, 92,15, 96,-18-wag, 72,-14], "#cf958c", 7);
+  sketch(ctx, [[-30,-35],[30,-35],[68,38],[48,52],[20,44],[0,54],[-22,44],[-50,52],[-68,38]], "#8e2f45", {lw:2.5, hatch:7, j:2, seed:210});   // мантия
+  oval(ctx, 0, 8, 38, 40, fur, {lw:2.5, hatch:6, seed:211});
+  oval(ctx, 0, 19, 22, 24, "#b9a797", {lw:0, seed:212});
+  [-1,1].forEach((s,i) => {
+    oval(ctx, s*22, 46, 13, 7, "#d9a096", {lw:1.8, seed:213+i});
+    oval(ctx, s*36, 8, 9, 7, "#d9a096", {lw:1.8, seed:215+i});
+  });
+  sketch(ctx, [[-42,-30],[-20,-22],[0,-26],[20,-22],[42,-30],[34,-12],[0,-8],[-34,-12]], "#f4f1e8", {lw:1.8, j:1.5, seed:217});   // горностай
+  [-22,-6,10,25].forEach((x,i) => ellipse(ctx, x, -17 + (i%2)*3, 2, 3.5, INK));
+  ctx.restore();
+
+  // семь голов: сначала крайние, чтобы средние были поверх
+  [0,6,1,5,2,4,3].forEach(i => {
+    const h = headPos(k,i), on = k.crowns[i], y = h.y + bob + (on ? 0 : 7);
+    if (i === k.glow && on) {
+      const p = 0.5 + 0.5*Math.sin(clock*7);
+      ellipse(ctx, h.x, y-6, 21+p*4, 23+p*4, "rgba(255,224,80," + (0.35+p*0.25) + ")");
+    }
+    [-1,1].forEach(s => { oval(ctx, h.x+s*9, y-9, 6, 7, fur, {lw:1.5, seed:220+i}); oval(ctx, h.x+s*9, y-9, 3, 4, "#d99a90", {lw:0, seed:230+i}); });
+    sketch(ctx, [[h.x-12,y-5],[h.x,y-11],[h.x+12,y-5],[h.x+8,y+7],[h.x,y+15],[h.x-8,y+7]], fur, {lw:1.8, j:0.7, seed:240+i});
+    [-1,1].forEach(s => {
+      if (on) { oval(ctx, h.x+s*4.5, y-2, 3, 2.5, "#ffd54a", {lw:1, j:0.2, seed:250+i}); ellipse(ctx, h.x+s*4.5, y-2, 1, 1.7, INK);
+                stroke(ctx, [h.x+s*9,y-8, h.x+s*5,y-5, h.x+s*1.5,y-4], INK, 1.5); }
+      else stroke(ctx, [h.x+s*2.5,y-4, h.x+s*4.5,y-2, h.x+s*6.5,y, h.x+s*6.5,y, h.x+s*6.5,y], INK, 1.6);
+      if (!on) stroke(ctx, [h.x+s*6.5,y-4, h.x+s*4.5,y-2, h.x+s*2.5,y], INK, 1.6);
+    });
+    oval(ctx, h.x, y+13, 3, 2.5, "#c9706c", {lw:1, j:0.2, seed:260+i});
+    if (on) drawCrown(ctx, h.x, y-17, 0.85);
+  });
+  if (k.frozen > 0) ellipse(ctx, k.x, k.y-15, 90, 85, "rgba(165,222,245,0.45)");
+  if (k.stun > 0) for (let i = 0; i < 4; i++) {
+    const a = clock*5 + i*Math.PI/2;
+    ellipse(ctx, k.x + Math.cos(a)*55, k.y - 102 + Math.sin(a)*10, 4, 4, "#ffe066");
+  }
+}
+
+function drawKingWarning() {
+  const k = G.king;
+  if (!k || !k.tele) return;
+  const a = 0.25 + 0.15*Math.sin(clock*18);
+  if (k.tele.type === "tail") {
+    ellipse(ctx, k.x, k.y, KING.tailRadius, KING.tailRadius, "rgba(230,40,40," + a + ")");
+  } else {
+    ctx.strokeStyle = "rgba(230,40,40," + a + ")"; ctx.lineWidth = 90; ctx.lineCap = "round";
+    ctx.beginPath(); ctx.moveTo(k.x,k.y);
+    ctx.lineTo(k.x + k.tele.ux*KING.dashLen, k.y + k.tele.uy*KING.dashLen); ctx.stroke();
+  }
+}
+
+// В третьей фазе видно только вокруг костра, Щелкунчика, снежков и голов короля
+const shade = document.createElement("canvas");
+shade.width = W; shade.height = H;
+function drawDarkness() {
+  const k = G.king;
+  if (!k || k.phase < 3) return;
+  const c = shade.getContext("2d");
+  c.globalCompositeOperation = "source-over";
+  c.clearRect(0,0,W,H);
+  c.fillStyle = "rgba(3,6,22,0.9)"; c.fillRect(0,0,W,H);
+  c.globalCompositeOperation = "destination-out";
+  const light = (x, y, r) => {
+    const g = c.createRadialGradient(x,y,r*0.35, x,y,r);
+    g.addColorStop(0, "rgba(0,0,0,1)"); g.addColorStop(1, "rgba(0,0,0,0)");
+    c.fillStyle = g; c.fillRect(x-r, y-r, r*2, r*2);
+  };
+  light(FIRE.x, FIRE.y, 130 + 160*G.fireHp/FIRE.maxHp);
+  light(G.hero.x, G.hero.y, 150);
+  light(k.x, k.y-60, 120);
+  light(mouse.x, mouse.y, 70);
+  for (const b of G.balls) light(b.x, b.y, 45);
+  ctx.drawImage(shade, 0, 0);
+}
+
+function drawBossBar() {
+  const k = G.king;
+  if (!k) return;
+  box(ctx, W/2-250, H-56, 500, 46, 12, "rgba(12,20,48,0.88)");
+  text("Крысиный король", W/2, H-43, 17, "#ffb3c1");
+  for (let i = 0; i < KING.crowns; i++) {      // по делению на каждую корону
+    const x = W/2 - 231 + i*66, left = crownsLeft(k);
+    const fill = i < left-1 ? 1 : i === left-1 ? 1 - k.points/KING.crownHp : 0;
+    box(ctx, x, H-28, 62, 11, 3, "#3b2433");
+    if (fill > 0) box(ctx, x, H-28, Math.max(6, 62*fill), 11, 3, "#e5486a");
+  }
+}
+
+// ===================== ОБНОВЛЕНИЕ =====================
+function update(dt) {
+  if (screen !== "play") return;
+  G.time += dt;
+  G.ballCd = Math.max(0, G.ballCd - dt);
+  G.towerCd = Math.max(0, G.towerCd - dt);
+
+  updateHero(dt);
+  if (aimId !== null && !G.finale) throwBall(mouse.x, mouse.y);   // палец держат: снежки летят подряд
+  if (G.tut) updateTutorial();
+  if (G.finale) { G.balls = []; updateFinale(dt); updateEffects(dt); return; }
+  const boss = G.level.king;
+  if (boss && G.kingState === 0 && G.time >= boss.warn) {
+    G.kingState = 1; sfx("slam"); G.shake = boss.t - boss.warn; banner("Земля дрожит... кто-то идёт");
+  }
+  if (boss && G.kingState === 1 && G.time >= boss.t) { G.kingState = 2; spawnKing(); }
+  for (const id in G.abilityCd) G.abilityCd[id] = Math.max(0, G.abilityCd[id] - dt);
+  G.blizzard = Math.max(0, G.blizzard - dt);
+  if (G.frostFx && (G.frostFx.life -= dt) <= 0) G.frostFx = null;
+
+  while (G.queue.length && G.queue[0].t <= G.time) {
+    const s = G.queue.shift();
+    G.wave = s.wave;
+    spawnMouse(s);
+    showTip(s.type);
+  }
+
+  for (const b of G.balls) {
+    const ox = b.x, oy = b.y;
+    b.x += b.vx*dt; b.y += b.vy*dt;
+    let hit = null, hitD = Infinity;
+    for (const m of G.mice) {
+      if (m.hp > 0 && segDist(m.x,m.y,ox,oy,b.x,b.y) < m.type.r + BALL.r) {
+        const d = dist(ox,oy,m.x,m.y);
+        if (d < hitD) { hit = m; hitD = d; }
+      }
+    }
+    if (hit) {
+      const helmetOn = hit.type.helmet && hit.hp === hit.type.hp;
+      if (helmetOn) burst(hit.x, hit.y, 10, "#ffcc40");
+      hit.hp -= helmetOn ? 1 : b.damage; hit.flash = 0.2; b.dead = true;
+      sfx(helmetOn ? "clink" : hit.hp > 0 ? "hit" : "pop");
+      burst(hit.x, hit.y, hit.hp > 0 ? 8 : 18, hit.hp > 0 ? "#ffffff" : "#bfe8ff");
+    }
+    if (!hit && !b.dead && G.king && hitKing(b, ox, oy)) { b.dead = true; if (G.finale) return; }
+    if (!hit && !b.dead) {
+      const h = G.holes.find(h => h.hp > 0 && segDist(h.x,h.y,ox,oy,b.x,b.y) < HOLE.r);
+      if (h) { sfx("hit"); h.hp -= b.damage; h.flash = 0.2; b.dead = true; burst(h.x, h.y, 8, "#ffffff"); }
+    }
+    if (b.x < -20 || b.x > W+20 || b.y < -20 || b.y > H+20) b.dead = true;
+  }
+  G.balls = G.balls.filter(b => !b.dead);
+  G.mice = G.mice.filter(m => m.hp > 0);
+  if (G.builder && G.builder.hp <= 0) G.builder = null;
+
+  for (const h of G.holes) if (h.hp <= 0) sfx("crack"), burst(h.x, h.y, 30, "#e3eefc");
+  G.holes = G.holes.filter(h => h.hp > 0);
+  updateHoles(dt);
+  for (const m of G.mice) updateMouse(m, dt);
+  if (G.king) updateKing(dt);
+  meltIce(dt);
+  for (const l of G.logs) if (l.hp <= 0) burst((l.x1+l.x2)/2, (l.y1+l.y2)/2, 30, "#2f7a52");
+  G.logs = G.logs.filter(l => l.hp > 0);
+
+  for (const t of G.towers) if (t.hp <= 0) {
+    G.towerLimit--;                  // сломанная башня пропадает насовсем
+    sfx("crack");
+    burst(t.x, t.y, 20, "#bfe8ff");
+  }
+  for (const w of G.walls) if (w.hp <= 0) sfx("crack"), burst((w.a.x+w.b.x)/2, (w.a.y+w.b.y)/2, 20, "#bfe8ff");
+  G.towers = G.towers.filter(t => t.hp > 0);
+  G.walls = G.walls.filter(w => w.hp > 0 && w.a.hp > 0 && w.b.hp > 0);
+
+  updateEffects(dt);
+
+  if (G.hero.hp <= 0) { G.hero.hp = 0; G.loseText = "Щелкунчик повержен..."; screen = "lose"; }
+  else if (G.fireHp <= 0) { G.fireHp = 0; G.loseText = "Костёр погас..."; screen = "lose"; }
+  else if (!G.level.king && !G.level.tutorial && !G.queue.length && !G.mice.length && !G.holes.length) {
+    G.earned = LEVEL_REWARD[G.index] || 0; save.money += G.earned; store();
+    screen = "win";
+  }
+}
+
+// ===================== РИСОВАНИЕ =====================
+function ellipse(c, x, y, rx, ry, color, rot) {
+  c.fillStyle = color;
+  c.beginPath(); c.ellipse(x, y, rx, ry, rot || 0, 0, Math.PI*2); c.fill();
+}
+function box(c, x, y, w, h, rad, color) {
+  c.fillStyle = color;
+  c.beginPath();
+  c.moveTo(x+rad, y);
+  c.arcTo(x+w, y, x+w, y+h, rad); c.arcTo(x+w, y+h, x, y+h, rad);
+  c.arcTo(x, y+h, x, y, rad); c.arcTo(x, y, x+w, y, rad);
+  c.fill();
+}
+function text(str, x, y, size, color, align) {
+  str = tr(str);
+  ctx.font = "bold " + size + "px 'Trebuchet MS', Verdana, sans-serif";
+  ctx.textAlign = align || "center"; ctx.textBaseline = "middle";
+  ctx.fillStyle = color || "#fff";
+  ctx.fillText(str, x, y);
+}
+
+// ===================== РИСУНОК ОТ РУКИ =====================
+const INK = "#2a1d1c";
+// один и тот же seed даёт одни и те же «дрожания» линии, чтобы картинка не мерцала
+function seeded(n) { return () => (n = (n*16807 + 11) % 2147483647) / 2147483647; }
+// неровное пятно по точкам: заливка, штриховка в тени и чернильный контур
+function sketch(c, pts, fill, o) {
+  o = o || {};
+  const R = seeded(o.seed || Math.abs(Math.round(pts[0][0]*31 + pts[0][1]*17 + pts.length*101)) + 7);
+  const j = o.j === undefined ? 1 : o.j;
+  const p = pts.map(q => [q[0] + (R()-0.5)*2*j, q[1] + (R()-0.5)*2*j]);
+  const n = p.length, mid = (a,b) => [(a[0]+b[0])/2, (a[1]+b[1])/2];
+  const path = () => {
+    c.beginPath();
+    if (o.sharp) { p.forEach((q,i) => i ? c.lineTo(q[0],q[1]) : c.moveTo(q[0],q[1])); }
+    else {
+      const s = mid(p[n-1], p[0]); c.moveTo(s[0], s[1]);
+      p.forEach((q,i) => { const m = mid(q, p[(i+1)%n]); c.quadraticCurveTo(q[0], q[1], m[0], m[1]); });
+    }
+    c.closePath();
+  };
+  path(); c.fillStyle = fill; c.fill();
+  if (o.hatch) {
+    const xs = p.map(q => q[0]), ys = p.map(q => q[1]);
+    const x1 = Math.min(...xs), x2 = Math.max(...xs), y1 = Math.min(...ys), y2 = Math.max(...ys);
+    const w = x2-x1, h = y2-y1;
+    c.save(); path(); c.clip();
+    c.strokeStyle = o.hatchColor || "rgba(30,15,30,0.3)"; c.lineWidth = o.hatch*0.16; c.lineCap = "round";
+    c.beginPath();
+    for (let x = x1 + w*0.58; x < x2 + h*0.5; x += o.hatch) {
+      c.moveTo(x + R()*2, y1 + h*R()*0.25); c.lineTo(x - h*0.45, y2 - h*R()*0.15);
+    }
+    c.stroke(); c.restore();
+  }
+  const lw = o.lw === undefined ? 2 : o.lw;
+  if (lw) {
+    path(); c.strokeStyle = o.ink || INK; c.lineWidth = lw; c.lineJoin = "round"; c.stroke();
+    c.save(); c.globalAlpha *= 0.35; c.translate((R()-0.5)*lw, (R()-0.5)*lw); c.lineWidth = lw*0.5; path(); c.stroke(); c.restore();
+  }
+}
+function oval(c, x, y, rx, ry, fill, o) {
+  const pts = [];
+  for (let i = 0; i < 10; i++) { const a = i*Math.PI/5; pts.push([x + Math.cos(a)*rx*1.04, y + Math.sin(a)*ry*1.04]); }
+  sketch(c, pts, fill, o);
+}
+function stroke(c, pts, color, lw) {
+  c.strokeStyle = color; c.lineWidth = lw; c.lineCap = "round"; c.lineJoin = "round";
+  c.beginPath(); c.moveTo(pts[0], pts[1]);
+  for (let i = 2; i+3 < pts.length; i += 4) c.quadraticCurveTo(pts[i], pts[i+1], pts[i+2], pts[i+3]);
+  c.stroke();
+}
+
+function tree(c, x, y, s) {
+  const R = seeded(Math.round(x*13 + y*7) + 3);
+  c.save(); c.translate(x,y); c.scale(s,s);
+  const thin = s > 2 ? 0.55 : 1;
+  const lean = (R()-0.5)*10;
+  ellipse(c, 10, 5, 44, 10, "rgba(50,70,110,0.25)");
+  sketch(c, [[-7,5],[-4,-22],[5,-22],[8,5]], "#6a4631", {sharp:true, hatch:4, lw:2*thin});
+  // ярусы снизу вверх, каждая лапа своей длины
+  [[-12,42],[-31,35],[-50,28],[-68,19]].forEach((t,i) => {
+    const by = t[0], w = t[1], top = by-34, dx = lean*i/3;
+    const pts = [[dx+(R()-0.5)*4, top], [dx+w*0.45, by-13], [dx+w*(0.9+R()*0.25), by+R()*6],
+      [dx+w*0.5, by-3], [dx+w*0.3, by+6+R()*4], [dx+2, by-2], [dx-w*0.35, by+5+R()*5],
+      [dx-w*0.55, by-4], [dx-w*(0.9+R()*0.25), by+2+R()*5], [dx-w*0.42, by-14]];
+    sketch(c, pts, ["#2e5a48","#356550","#3b6d55","#44775c"][i], {sharp:true, j:1.6, hatch:5, lw:1.8*thin, seed:i+Math.round(x)+5});
+    sketch(c, [[dx, top+1],[dx+w*0.3, by-18],[dx+w*0.1, by-20],[dx-w*0.1, by-13],[dx-w*0.28, by-17],[dx-w*0.5, by-9],[dx-w*0.25, by-22]],
+      "#f4f1e8", {lw:0.9*thin, ink:"#6d7f9c", j:1.5, seed:i+9});
+  });
+  [[-13,-15,"#c9463c"],[15,-23,"#e3b04b"],[-6,-37,"#e3b04b"],[11,-47,"#6fa8c4"],[-3,-62,"#c9463c"]].forEach((p,i) => {
+    stroke(c, [p[0],p[1]-6, p[0]+1,p[1]-4, p[0],p[1]-2], INK, 0.8*thin);
+    oval(c, p[0], p[1]+1, 3.2, 3.5, p[2], {lw:1.1*thin, j:0.3, seed:i+500});
+    ellipse(c, p[0]-1, p[1], 0.9, 0.9, "#fff");
+  });
+  c.restore();
+}
+
+function garland(y) {
+  const colors = ["#ff5252","#ffd740","#69f0ae","#40c4ff"];
+  ctx.strokeStyle = "#24503a"; ctx.lineWidth = 3;
+  for (let x = 0; x < W; x += 160) {
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.quadraticCurveTo(x+80, y+36, x+160, y); ctx.stroke();
+    for (let i = 1; i < 5; i++) {
+      const t = i/5, bx = x + 160*t, by = y + 72*t*(1-t) + 6;
+      const on = Math.sin(clock*3 + i + x) > -0.3;
+      ctx.globalAlpha = on ? 0.3 : 0;
+      ellipse(ctx, bx, by, 11, 11, colors[i-1]);
+      ctx.globalAlpha = 1;
+      ellipse(ctx, bx, by, 4, 6, colors[i-1]);
+    }
+  }
+}
+
+// Неподвижный фон уровня рисуем один раз при запуске уровня
+function makeGround(L) {
+  const canvas = document.createElement("canvas");
+  canvas.width = W; canvas.height = H;
+  const c = canvas.getContext("2d");
+  const R = seeded(1892), rr = (a,b) => a + R()*(b-a);
+  c.fillStyle = "#c3cfe0"; c.fillRect(0,0,W,H);
+  for (let i = 0; i < 90; i++) {            // размытые пятна, как от акварели
+    const x = rr(0,W), y = rr(0,H), r = rr(50,170);
+    const col = ["236,238,240","150,170,204","214,205,214"][i%3];
+    const g = c.createRadialGradient(x,y,0,x,y,r);
+    g.addColorStop(0, "rgba("+col+",0.45)"); g.addColorStop(1, "rgba("+col+",0)");
+    c.fillStyle = g; c.fillRect(x-r,y-r,r*2,r*2);
+  }
+  for (let i = 0; i < 120; i++) {           // сугробы карандашными дугами
+    const x = rr(0,W), y = rr(60,H), w = rr(12,46);
+    stroke(c, [x-w,y, x,y-rr(5,13), x+w,y+rr(-2,3)], "rgba(92,112,150,0.35)", rr(0.8,1.6));
+    stroke(c, [x-w*0.6,y-1, x,y-rr(9,15), x+w*0.5,y-2], "rgba(255,255,255,0.65)", 2);
+  }
+  for (let i = 0; i < 55; i++) {            // сухая трава из-под снега
+    const x = rr(0,W), y = rr(70,H);
+    for (let k = -2; k <= 2; k++) stroke(c, [x+k*2,y, x+k*3,y-5, x+k*5+rr(-2,2),y-rr(6,13)], "rgba(105,84,66,0.6)", 1);
+  }
+  for (let i = 0; i < 9000; i++) {          // зерно бумаги
+    c.fillStyle = R() < 0.5 ? "rgba(255,255,255,0.35)" : "rgba(60,60,100,0.16)";
+    c.fillRect(rr(0,W), rr(0,H), rr(0.6,2), rr(0.6,2));
+  }
+
+  const lake = L.lake, drifts = L.drifts || [];
+  if (lake) {                        // замёрзшее озеро
+    oval(c, lake.x, lake.y, lake.rx+9, lake.ry+9, "#e9ebea", {lw:1.5, ink:"#7385a6", j:3, seed:101});
+    oval(c, lake.x, lake.y, lake.rx, lake.ry, "#9cc4d6", {lw:2.2, ink:"#4d7590", j:2, hatch:11, hatchColor:"rgba(255,255,255,0.45)", seed:102});
+    [[-70,-110,55],[30,-60,70],[-100,40,60],[20,90,50],[-30,-10,35]].forEach(l => {
+      const x = lake.x+l[0], y = lake.y+l[1], w = l[2];
+      stroke(c, [x,y, x+w*0.3,y+10, x+w*0.5,y+5, x+w*0.8,y-2, x+w,y-8], "rgba(255,255,255,0.85)", 1.6);
+    });
+  }
+  drifts.forEach((d,i) => {          // глубокие сугробы
+    ellipse(c, d.x+6, d.y+10, d.rx, d.ry*0.95, "rgba(40,55,100,0.22)");
+    oval(c, d.x, d.y, d.rx, d.ry, "#dbe3ee", {lw:2, ink:"#51668f", j:3, hatch:8, hatchColor:"rgba(70,100,160,0.35)", seed:110+i});
+    [[-0.38,-0.08,0.45],[0.22,-0.24,0.5],[0.26,0.26,0.4]].forEach((h,k) =>
+      oval(c, d.x+h[0]*d.rx, d.y+h[1]*d.ry, d.rx*h[2], d.ry*h[2], "#f4f1e8", {lw:1.3, ink:"#7d90b3", j:2, seed:130+i*3+k}));
+  });
+  if (L.ice) {                       // замёрзшая река
+    const x1 = L.ice.x1, x2 = L.ice.x2;
+    const bank = (x, side, seed) => {
+      const R2 = seeded(seed), pts = [];
+      for (let y = -30; y <= H+30; y += 40) pts.push([x + side*R2()*8, y]);
+      return pts;
+    };
+    const shape = (grow, seed) => bank(x1-grow, -1, seed).concat(bank(x2+grow, 1, seed+1).reverse());
+    sketch(c, shape(8, 501), "#e9ebea", {lw:1.5, ink:"#7385a6", j:2, seed:140});
+    sketch(c, shape(-1, 601), "#9cc4d6", {lw:2.2, ink:"#4d7590", j:1.5, seed:141});
+    for (let y = 40; y < H; y += 85) {
+      const a = x1 + 15 + (y*7) % (x2-x1-80);
+      stroke(c, [a,y, a+18,y+12, a+30,y+8, a+46,y, a+62,y-7], "rgba(255,255,255,0.85)", 1.6);
+    }
+  }
+  const wet = [L.ice && { ...L.ice, y1:0, y2:H }, L.river && { y1:0, y2:H, ...L.river }].filter(Boolean);
+  const busy = (x,y) =>
+    [lake, ...drifts].some(e => e && ((x-e.x)/(e.rx+40))**2 + ((y-20-e.y)/(e.ry+50))**2 < 1) ||
+    wet.some(a => x > a.x1-35 && x < a.x2+35 && y > a.y1-10 && y-80 < a.y2) ||
+    (L.logs || []).some(l => segDist(x,y-30,l.x1,l.y1,l.x2,l.y2) < 60) ||
+    (!!L.bigTree && dist(x,y,L.bigTree.x,L.bigTree.y-110) < 200);
+  if (L.bigTree) tree(c, L.bigTree.x, L.bigTree.y, 3);
+  if (L.king) {
+    oval(c, FIRE.x, 228, 78, 28, "#8d7460", {lw:2, hatch:5, j:3, seed:301});
+    oval(c, FIRE.x, 228, 62, 19, "#231712", {lw:2, j:2, seed:302});
+  }
+  [[70,170],[130,400],[60,640],[420,130],[890,140],[1190,190],[1110,420],[1200,660],[880,660],[400,640],[1050,100]]
+    .forEach(p => { const s = 0.8 + R()*0.3; if (!busy(p[0], p[1])) tree(c, p[0], p[1], s); });
+  return canvas;
+}
+
+function drawRiver(r) {
+  if (r.lake) { drawLake(r); return; }
+  const bank = (x, side, seed) => {
+    const R = seeded(seed), pts = [];
+    for (let y = -30; y <= H+30; y += 40) pts.push([x + side*R()*8, y]);
+    return pts;
+  };
+  const shape = (grow, seed) => bank(r.x1-grow, -1, seed).concat(bank(r.x2+grow, 1, seed+1).reverse());
+  sketch(ctx, shape(8, 301), "#e9ebea", {lw:1.5, ink:"#7385a6", j:2, seed:7});
+  sketch(ctx, shape(-1, 401), "#365f7e", {lw:2.2, ink:"#223d55", j:1.5, seed:9});
+  ctx.fillStyle = "rgba(25,45,75,0.35)"; ctx.fillRect(r.x1+34, 0, r.x2-r.x1-68, H);
+  for (let i = 0; i < 26; i++) {
+    const y = (i*61 + clock*(35 + i%3*9)) % (H+60) - 30;
+    const x = r.x1 + 12 + (i*43) % (r.x2-r.x1-48), w = 12 + i%4*6;
+    stroke(ctx, [x,y, x+w*0.3,y+7, x+w*0.55,y+2, x+w*0.8,y-2, x+w,y+3], "rgba(190,220,225,0.55)", 1.4);
+  }
+  for (let i = 0; i < 4; i++) {             // плывущие льдинки
+    const y = (i*211 + clock*28) % (H+80) - 40, x = r.x1 + 26 + (i*47) % 70;
+    sketch(ctx, [[x-11,y-3],[x-2,y-8],[x+10,y-4],[x+8,y+5],[x-6,y+7]], "#cfe0e6", {sharp:true, lw:1.2, ink:"#567b94", seed:i+400});
+  }
+}
+
+function drawLog(l) {
+  const len = Math.hypot(l.x2-l.x1, l.y2-l.y1);
+  ctx.save();
+  ctx.translate(l.x1, l.y1); ctx.rotate(Math.atan2(l.y2-l.y1, l.x2-l.x1));
+  ellipse(ctx, len/2, 14, len/2+8, 12, "rgba(40,55,100,0.25)");
+  sketch(ctx, [[-14,-8],[34,-7],[36,7],[-13,9]], "#6a4631", {sharp:true, hatch:4, lw:2, seed:41});
+  oval(ctx, -13, 0, 4, 8, "#c89a6a", {lw:1.5, seed:42});
+  for (let i = 0; i < 5; i++) {                       // ярусы лап, к макушке уже
+    const x = 18 + i*(len-40)/5, w = 30 - i*3.5, tip = x + len/4.2;
+    sketch(ctx, [[x,-w],[x+14,-w*0.45],[tip,0],[x+14,w*0.45],[x,w],[x+9,w*0.4],[x+3,0],[x+9,-w*0.4]],
+      ["#2e5a48","#356550","#3b6d55","#44775c","#44775c"][i], {sharp:true, j:1.6, hatch:5, lw:1.8, seed:43+i});
+    sketch(ctx, [[x+2,-w+2],[x+16,-w*0.45],[x+26,-w*0.2],[x+13,-w*0.3],[x+6,-w*0.5]], "#f4f1e8", {lw:0.9, ink:"#6d7f9c", j:1, seed:53+i});
+  }
+  ctx.restore();
+}
+
+function drawHole(h) {
+  oval(ctx, h.x, h.y+2, HOLE.r+10, HOLE.r+3, "#8d7460", {lw:2, hatch:4, j:2.5, seed:61});
+  oval(ctx, h.x, h.y, HOLE.r, HOLE.r-7, h.flash > 0 ? "#ffffff" : "#231712", {lw:2, j:1.5, seed:62});
+  [[-29,6],[25,-14],[27,12],[-19,-20]].forEach((p,i) =>
+    oval(ctx, h.x+p[0], h.y+p[1], 7, 5.5, "#6f5444", {lw:1.5, hatch:3, seed:63+i}));
+  bar(h.x, h.y-HOLE.r-14, 44, h.hp/HOLE.hp, "#ff7043");
+}
+
+// прямоугольное озеро со скруглёнными, неровными берегами
+function lakeShape(r, grow) {
+  const x1 = r.x1-grow, x2 = r.x2+grow, y1 = r.y1-grow, y2 = r.y2+grow, k = 42;
+  return [[x1+k,y1],[(x1+x2)/2,y1-4],[x2-k,y1],[x2-8,y1+12],[x2,y1+k],[x2+4,(y1+y2)/2],[x2,y2-k],[x2-10,y2-12],
+          [x2-k,y2],[(x1+x2)/2,y2+5],[x1+k,y2],[x1+9,y2-11],[x1,y2-k],[x1-4,(y1+y2)/2],[x1,y1+k],[x1+11,y1+10]];
+}
+function drawLake(r) {
+  sketch(ctx, lakeShape(r, 9), "#e9ebea", {lw:1.5, ink:"#7385a6", j:3, seed:17});
+  sketch(ctx, lakeShape(r, -1), "#365f7e", {lw:2.2, ink:"#223d55", j:2, seed:19});
+  for (let i = 0; i < 16; i++) {
+    const x = r.x1 + 18 + (i*47) % (r.x2-r.x1-55) + Math.sin(clock*1.4+i)*5;
+    const y = r.y1 + 32 + (i*83) % (r.y2-r.y1-64), w = 12 + i%4*5;
+    stroke(ctx, [x,y, x+w*0.3,y+7, x+w*0.55,y+2, x+w*0.8,y-2, x+w,y+3], "rgba(190,220,225,0.55)", 1.4);
+  }
+}
+
+function drawPlank(r, y, progress) {
+  const x = r.x1 - PLANK.over, full = r.x2 - r.x1 + PLANK.over*2, h = PLANK.half;
+  const w = full * progress;
+  if (w < 2) return;
+  ctx.fillStyle = "rgba(0,10,30,0.3)"; ctx.fillRect(x+3, y-h+7, w, h*2);
+  [0,1].forEach(i => {
+    const t = y-h + i*h, end = x + w - (i && progress >= 1 ? 4 : 0);
+    sketch(ctx, [[x+i*4,t+1],[x+w*0.5,t],[end,t+1],[end-3,t+h*0.55],[end,t+h-1],[x+w*0.5,t+h],[x+i*4,t+h-1]],
+      i ? "#8e623d" : "#a2744a", {sharp:true, lw:1.6, j:0.8, seed:Math.round(y)+i});
+    stroke(ctx, [x+10,t+6, x+w*0.35,t+3, x+w*0.7,t+8], "rgba(60,35,20,0.55)", 1);
+  });
+  if (progress >= 1) [x+9, x+full-12].forEach(nx => { ellipse(ctx,nx,y-8,2,2,INK); ellipse(ctx,nx+2,y+8,2,2,INK); });
+}
+
+function bar(x, y, w, value, color) {
+  box(ctx, x-w/2-1, y-1, w+2, 7, 2, "rgba(10,16,36,0.8)");
+  ctx.fillStyle = color; ctx.fillRect(x-w/2, y, w*Math.max(0,value), 5);
+}
+
+function drawWall(a, b, color, edge, strong) {
+  const len = dist(a.x,a.y,b.x,b.y), n = Math.max(1, Math.round(len/19));
+  const ux = (b.x-a.x)/(len||1), uy = (b.y-a.y)/(len||1), half = len/n/2 + 1.5, t = WALL.half + 1 + (strong ? 5 : 0);
+  const list = [];
+  for (let i = 0; i < n; i++) list.push([a.x + (b.x-a.x)*(i+0.5)/n, a.y + (b.y-a.y)*(i+0.5)/n, i]);
+  list.sort((p,q) => p[1]-q[1]);
+  for (const q of list) {
+    const at = (u,v) => [q[0] + ux*u - uy*v, q[1] + uy*u + ux*v - 3];
+    const base = [at(-half,-t), at(half,-t+2), at(half-1,t), at(-half+1,t-1)];
+    sketch(ctx, base.map(p => [p[0], p[1]+7]), edge, {sharp:true, lw:1.5, ink:"#2f5f80", j:1, seed:q[2]+3});
+    sketch(ctx, base, color, {sharp:true, lw:1.5, ink:"#3d789c", j:1.8, seed:q[2]+21});
+    stroke(ctx, [...at(-half*0.5,-3), ...at(0,-7), ...at(half*0.4,-4)], "rgba(255,255,255,0.9)", 1.6);
+    if (strong) {                       // прочная стена: тёмный нижний пояс и золотые заклёпки
+      stroke(ctx, [...at(-half*0.85,t-5), ...at(0,t-2), ...at(half*0.85,t-5)], "#1f4f7a", 2.2);
+      const r = at(0,-t+7); ellipse(ctx, r[0], r[1], 2.6, 2.6, "#ffd54f");
+      const r2 = at(0,t-9); ellipse(ctx, r2[0], r2[1], 2.2, 2.2, "#ffd54f");
+    }
+  }
+}
+
+function drawTower(x, y, color, edge) {
+  const line = "#2f6385", o = (seed, extra) => Object.assign({sharp:true, lw:1.4, ink:line, j:0.9, seed}, extra);
+  ellipse(ctx, x+5, y+17, TOWER.r+5, 9, "rgba(40,55,100,0.3)");
+  sketch(ctx, [[x-21,y+15],[x-17,y-20],[x+17,y-21],[x+21,y+14],[x+9,y+21],[x-10,y+21]], edge, o(31,{hatch:4, hatchColor:"rgba(25,70,120,0.4)"}));
+  [[-8,11],[3,13],[14,10]].forEach((r,i) => {
+    const yy = y + r[0] - 3;
+    stroke(ctx, [x-19,yy+6, x,yy+11, x+20,yy+5], line, 1.1);
+    [-r[1], i === 1 ? 0 : 3, r[1]].forEach(dx => stroke(ctx, [x+dx,yy+9, x+dx+0.5,yy+13, x+dx,yy+17], line, 1.1));
+  });
+  oval(ctx, x, y-20, 19, 8, color, o(41,{sharp:false}));
+  [[-15,-24],[0,-28],[15,-24],[-8,-15],[10,-15]].forEach((p,i) =>
+    sketch(ctx, [[x+p[0]-5,y+p[1]-6],[x+p[0]+5,y+p[1]-5],[x+p[0]+4,y+p[1]+5],[x+p[0]-5,y+p[1]+4]], color, o(50+i)));
+  sketch(ctx, [[x-3,y+21],[x-3,y+6],[x,y+2],[x+4,y+7],[x+4,y+21]], "#35607f", o(61));
+  stroke(ctx, [x-13,y-8, x-15,y, x-14,y+8], "#fff", 2.2);
+}
+
+function drawMouse(m) {
+  if (m.jump) {            // в прыжке мышь поднимается над тенью
+    const up = Math.sin(m.jump.t*Math.PI)*36;
+    ellipse(ctx, m.x, m.y+10, m.type.r, 5, "rgba(40,45,85,0.35)");
+    ctx.save(); ctx.translate(0, -up);
+    drawMouse(Object.assign({}, m, { jump:null }));
+    ctx.restore();
+    return;
+  }
+  const size = m.type.r / 16, T = MOUSE_TYPES;
+  const r = m.type.r, hurt = m.hp < m.type.hp;
+  if (m.look === undefined) { m.look = Math.floor(Math.random()*3); m.face = 1; }
+  const cs = Math.cos(m.angle);
+  if (Math.abs(cs) > 0.15) m.face = cs > 0 ? 1 : -1;
+  const biting = m.action === "gnaw" || m.action === "attack";
+  const walk = m.action === "move" && m.frozen <= 0 ? m.phase : 0;
+  const bite = biting ? Math.sin(m.phase*2) : 0;
+  const white = m.flash > 0;
+  const own = m.type === T.fast ? "#b0703a" : m.type === T.fat ? "#665a70" : m.type === T.jumper ? "#4d7a5c" :
+              m.type.miner ? "#7a5a3c" : ["#77685f","#68646b","#8a715c"][m.look];
+  const fur = white ? "#fff" : own;
+  const belly = white ? "#fff" : "#b9a797";
+  ellipse(ctx, m.x, m.y+10*size, r*1.15, 5*size, "rgba(40,45,85,0.3)");
+  ctx.save();
+  ctx.translate(m.x + m.face*bite*2, m.y - (walk ? Math.abs(Math.sin(walk))*2 : 0)); ctx.scale(m.face*size, size);
+  const o = {lw:1.5, j:0.5, seed:m.look+11};
+  // хвост
+  const wag = Math.sin(m.phase*0.7)*4;
+  stroke(ctx, [-13,4, -26,12+wag, -30,0, -32,-8-wag, -24,-9], INK, 4);
+  stroke(ctx, [-13,4, -26,12+wag, -30,0, -32,-8-wag, -24,-9], "#cf958c", 2);
+  // дальние лапы
+  const leg = (x, k) => { const d = walk ? Math.sin(walk + k)*4 : 0; oval(ctx, x+d, 9 - Math.max(0,d)*0.4, 3.8, 2.4, "#d9a096", {lw:1.2, j:0.3}); };
+  leg(-9, Math.PI); leg(7, 0);
+  // горбатое тело
+  sketch(ctx, [[-16,4],[-14,-6],[-5,-12],[5,-9],[10,-3],[9,5],[0,9],[-11,9]], fur, Object.assign({hatch:3.5}, o));
+  if (m.type.fat) oval(ctx, -4, 2, 14, 11, fur, Object.assign({hatch:4}, o));           // толстое брюхо
+  sketch(ctx, m.type.fat ? [[-12,5],[0,0],[8,5],[-1,13],[-11,10]] : [[-6,6],[3,3],[9,5],[0,9],[-7,8]], belly, {lw:0, j:0.4});
+  if (m.type === T.jumper) oval(ctx, -11, 4, 8, 6, "#8fc6a0", o);                         // сильная задняя лапа
+  if (m.type === T.fast) {                                                              // полосы скорости
+    stroke(ctx, [-11,-3, -3,-6, 5,-3], "#fff3df", 1.8); stroke(ctx, [-12,2, -4,0, 3,2], "#fff3df", 1.8);
+  }
+  leg(-6, 0); leg(10, Math.PI);
+  // дальнее ухо, голова с острой мордой, ближнее ухо
+  oval(ctx, 8, -13, 4.5, 5, fur, o);
+  const jaw = biting ? Math.abs(bite)*3.5 : 0;
+  if (jaw > 0.5) sketch(ctx, [[9,3],[18,3+jaw],[10,5+jaw*0.6]], "#7a2e30", {lw:1.2, sharp:true, j:0.2});
+  sketch(ctx, [[3,-7],[9,-11],[16,-7],[23,-1],[22,2],[14,4],[6,5]], fur, o);
+  oval(ctx, 3.5, -11, 5.5, 6.5, fur, o);
+  oval(ctx, 4, -10.5, 3, 4, "#d99a90", {lw:0, j:0.3});
+  // злой прищуренный глаз
+  oval(ctx, 13.5, -4, 2.8, 2.4, "#ffd54a", {lw:1, j:0.2});
+  ellipse(ctx, 14.2, -3.8, 1.1, 1.7, INK);
+  stroke(ctx, [9.5,-9.5, 13,-8, 17,-5], INK, 1.8);
+  oval(ctx, 23, 0, 2.2, 2, "#c9706c", {lw:1, j:0.2});
+  sketch(ctx, [[17,3],[19,3],[18,6.5]], "#fff5da", {lw:0.8, sharp:true, j:0.1});
+  stroke(ctx, [19,0, 24,-5, 29,-5], INK, 0.7); stroke(ctx, [19,1, 25,3, 29,7], INK, 0.7);
+  if (m.type.helmet && !hurt) {     // золотой шлем
+    sketch(ctx, [[1,-9],[5,-18],[12,-19],[18,-13],[20,-7],[11,-8]], "#e3b04b", {lw:1.5, j:0.3, hatch:3, seed:31});
+    stroke(ctx, [0,-8, 11,-6, 21,-6], INK, 2.2); stroke(ctx, [10,-19, 12,-23, 15,-21], "#c9463c", 2.5);
+  }
+  if (m.type.miner) {               // каска с фонарём и кирка
+    sketch(ctx, [[2,-9],[5,-17],[13,-18],[19,-9]], "#d98324", {lw:1.5, j:0.3, seed:32});
+    oval(ctx, 17, -13, 3, 3, "#fff3a0", {lw:1.2, j:0.2, seed:33});
+    stroke(ctx, [-9,6, -2,-2, 5,-12], "#5c3b28", 2.8);
+    stroke(ctx, [-2,-15, 6,-14, 12,-6], INK, 4); stroke(ctx, [-2,-15, 6,-14, 12,-6], "#c9d2d8", 2);
+  }
+  if (hurt) {                       // раненая: перевязанная голова
+    sketch(ctx, [[6,-11],[11,-11],[12,3],[8,4]], "#efe9da", {lw:1, sharp:true, j:0.3});
+    ellipse(ctx, 9.5, -5, 1.8, 2.2, "#b3332f");
+  }
+  ctx.restore();
+  if (m.frozen > 0) sketch(ctx, [[m.x-23,m.y-12],[m.x-8,m.y-21],[m.x+16,m.y-18],[m.x+27,m.y-2],[m.x+18,m.y+13],[m.x-14,m.y+14],[m.x-27,m.y+3]],
+    "rgba(165,222,245,0.55)", {sharp:true, lw:1.5, ink:"#eefaff", j:0.5, seed:5});
+  if (hurt) bar(m.x, m.y-r-13, 22, m.hp/m.type.hp, "#ff7043");
+  if (m.dig > 0 && !m.dug) bar(m.x, m.y-r-21, 34, m.dig/HOLE.digTime, "#ffd740");   // сколько прорыто
+}
+
+function drawHero() {
+  const h = G.hero;
+  const hop = h.moving ? Math.abs(Math.sin(h.step))*3 : 0;
+  ctx.save();
+  ctx.translate(h.x, h.y+18-hop); ctx.rotate(h.moving ? Math.sin(h.step)*0.05 : 0); ctx.scale(0.21, 0.21);
+  nutcracker(0, 0, G.finale ? SKINS.find(k => k.id === "prince") : null, h.moving ? h.step : 0);
+  ctx.restore();
+  if (h.flash > 0) { ctx.globalAlpha = 0.4; ellipse(ctx, h.x, h.y-16, 18, 36, "#ff3d3d"); ctx.globalAlpha = 1; }
+  bar(h.x, h.y-66, 44, h.hp/PLAYER.hp, "#4caf50");
+}
+
+function drawFire(x, y, strength) {
+  if (strength > 0) {
+    const glow = ctx.createRadialGradient(x,y,10, x,y,90 + 90*strength);
+    glow.addColorStop(0, "rgba(255,170,60,0.5)"); glow.addColorStop(1, "rgba(255,150,50,0)");
+    ellipse(ctx, x, y, 190, 190, glow);
+  }
+  ellipse(ctx, x, y+10, 44, 26, "rgba(70,45,40,0.45)");   // проталина
+  const stone = i => {
+    const a = i/9*Math.PI*2 + 0.2;
+    oval(ctx, x+Math.cos(a)*33, y+9+Math.sin(a)*21, 8 + (i*5)%4, 6 + (i*3)%3, ["#817a78","#6c6a74","#948a80"][i%3], {lw:1.6, hatch:3, seed:i+70});
+  };
+  const order = [...Array(9).keys()].sort((a,b) => Math.sin(a/9*6.283+0.2) - Math.sin(b/9*6.283+0.2));
+  order.slice(0,5).forEach(stone);
+  [[[-27,-1],[-20,-6],[25,14],[20,23]], [[27,-2],[21,-8],[-26,15],[-19,23]]].forEach((l,i) => {
+    sketch(ctx, l.map(p => [x+p[0], y+p[1]]), i ? "#704a30" : "#5c3b28", {sharp:true, lw:1.8, hatch:4, seed:80+i});
+    oval(ctx, x+(i ? -22 : 22), y+19, 4, 5, "#c89a6a", {lw:1.3, seed:90+i});
+  });
+  if (strength > 0) {
+    const s = 0.45 + 0.55*strength, f = Math.floor(clock*10);   // пламя «перерисовывается» 10 раз в секунду
+    const R = seeded(f*37 + 5);
+    [["#c8432a",23,58],["#e98a2c",16,43],["#f8d765",8,26]].forEach((l,i) => {
+      const w = l[1]*s, h = l[2]*s, k = () => (R()-0.5)*7*s;
+      sketch(ctx, [[x,y+16],[x-w,y+7],[x-w*0.8+k(),y-h*0.35],[x-w*0.75+k(),y-h*0.62+k()],[x-w*0.3,y-h*0.28],
+        [x+k(),y+8-h+k()],[x+w*0.28,y-h*0.35],[x+w*0.8+k(),y-h*0.55+k()],[x+w*0.9+k(),y-h*0.15],[x+w,y+8]],
+        l[0], {sharp:true, lw:i ? 0 : 1.8, ink:"#6b2018", j:1, seed:f+i+2});
+    });
+  } else oval(ctx, x, y+5, 17, 8, "#2b2b30", {lw:1.5});
+  order.slice(5).forEach(stone);
+}
+
+const flakes = Array.from({length:140}, () => ({ x:rand(0,W), y:rand(0,H), r:rand(1,3.2), v:rand(20,60), p:rand(0,6) }));
+function drawSnow(dt) {
+  ctx.globalAlpha = 0.8;
+  for (const f of flakes) {
+    f.y += f.v*dt; f.x += Math.sin(clock + f.p)*12*dt;
+    if (f.y > H) { f.y = -4; f.x = rand(0,W); }
+    ellipse(ctx, f.x, f.y, f.r, f.r, "#fff");
+  }
+  ctx.globalAlpha = 1;
+}
+
+function button(x, y, w, h, label, action, size, disabled) {
+  const hover = !disabled && mouse.x > x-w/2 && mouse.x < x+w/2 && mouse.y > y-h/2 && mouse.y < y+h/2;
+  box(ctx, x-w/2, y-h/2+6, w, h, 14, "rgba(0,0,0,0.35)");
+  box(ctx, x-w/2, y-h/2, w, h, 14, disabled ? "#59627a" : hover ? "#e8454f" : "#c62f3b");
+  box(ctx, x-w/2+8, y-h/2+4, w-16, 5, 2, "rgba(255,255,255,0.75)");
+  text(label, x, y+3, size || 28, disabled ? "#b7bfd4" : "#fff");
+  if (!disabled) buttons.push({ x:x-w/2, y:y-h/2, w, h, action });
+}
+
+function nightSky() {
+  const g = ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0, "#0b1230"); g.addColorStop(1, "#2a4478");
+  ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+  oval(ctx, 1140, 130, 44, 44, "#f6e7b4", {lw:2.5, ink:"#b99a62", j:1.5, hatch:7, hatchColor:"rgba(165,125,60,0.35)", seed:601});
+  [[1124,118,9],[1150,146,6],[1133,152,4]].forEach((p,i) => oval(ctx, p[0], p[1], p[2], p[2]*0.8, "#e2cd92", {lw:1.2, ink:"#b99a62", seed:610+i}));
+  for (let i = 0; i < 60; i++)
+    ellipse(ctx, (i*211)%W, (i*97)%420, 1.5, 1.5, "rgba(255,255,255," + (0.4+0.4*Math.sin(clock*2+i)) + ")");
+  sketch(ctx, [[-40,760],[-40,600],[120,578],[330,568],[560,590],[760,640],[920,760]], "#bccbe2", {lw:2.5, ink:"#51668f", j:2, seed:620});
+  sketch(ctx, [[340,760],[520,640],[760,590],[1010,579],[1180,590],[1320,615],[1320,760]], "#dde5ef", {lw:2.5, ink:"#6a7fa6", j:2, seed:621});
+}
+
+function nutcracker(x, y, skin, step) {
+  const k = skin || SKINS.find(v => v.id === save.skin);
+  const c = ctx, swing = step ? Math.sin(step)*9 : 0;
+  const o = (hatch, extra) => Object.assign({lw:6, j:2.2, hatch}, extra);
+  const sh = o(0, {sharp:true});
+  c.save(); c.translate(x,y);
+  ellipse(c, 6, 4, 78, 14, "rgba(40,50,90,0.3)");
+  // ноги и сапоги
+  [-1,1].forEach(s => {
+    const up = Math.max(0, s*swing);
+    sketch(c, [[s*6,-82],[s*36,-82],[s*33,-36-up],[s*9,-36-up]], "#e9e0cd", o(9,{sharp:true}));
+    sketch(c, [[s*7,-44-up],[s*35,-44-up],[s*33,-14-up],[s*48,-9-up],[s*47,3-up],[s*6,3-up]], "#33262b", o(0));
+    stroke(c, [s*13,-35-up, s*14,-24-up, s*13,-12-up], "#8d7a80", 4);
+  });
+  // руки позади мундира
+  [-1,1].forEach(s => {
+    const a = s*swing*0.6;
+    sketch(c, [[s*38,-168],[s*60,-160],[s*72,-120],[s*74+a,-90],[s*55+a,-86],[s*50,-125]], k.arms, o(9));
+    sketch(c, [[s*52+a,-95],[s*77+a,-98],[s*76+a,-84],[s*54+a,-81]], k.trim, o(0,{sharp:true, lw:4}));
+    oval(c, s*66+a, -72, 12, 12, "#f1e6d2", o(0,{lw:4.5}));
+  });
+  // мундир с фалдами
+  sketch(c, [[-42,-172],[0,-177],[43,-171],[40,-125],[52,-64],[20,-70],[0,-80],[-22,-70],[-53,-66],[-39,-125]], k.coat, o(10,{sharp:true}));
+  stroke(c, [-37,-163, 0,-130, 36,-96], "#eadfc6", 11);
+  [-148,-126,-104].forEach((by,i) => [-1,1].forEach(s => oval(c, s*14+i, by, 5, 5.5, k.trim, o(0,{lw:3}))));
+  sketch(c, [[-41,-90],[41,-93],[42,-78],[-42,-76]], "#33262b", o(0,{sharp:true, lw:4}));
+  sketch(c, [[-11,-95],[12,-96],[13,-73],[-10,-72]], k.trim, o(0,{sharp:true, lw:4}));
+  // эполеты с бахромой
+  [-1,1].forEach(s => {
+    for (let i = 0; i < 5; i++) stroke(c, [s*(34+i*8),-164, s*(35+i*8.5),-156, s*(36+i*9),-147+(i%2)*4], k.fringe, 4.5);
+    oval(c, s*49, -167, 21, 9, k.trim, o(7,{lw:4}));
+  });
+  // волосы и голова
+  [-1,1].forEach(s => sketch(c, [[s*28,-236],[s*48,-224],[s*43,-206],[s*53,-190],[s*39,-174],[s*27,-190]], "#eee9dc", o(8,{lw:4})));
+  sketch(c, [[-34,-238],[34,-239],[36,-190],[28,-170],[-29,-171],[-36,-192]], "#e8bd92", o(8));
+  [-1,1].forEach(s => {
+    oval(c, s*22, -196, 8, 6, "rgba(200,80,70,0.55)", {lw:0});
+    oval(c, s*14, -216, 8, 7, "#fbf6ea", o(0,{lw:3}));
+    ellipse(c, s*13, -215, 3.6, 4.2, INK);
+    ellipse(c, s*13-1.5, -217, 1.3, 1.3, "#fff");
+    stroke(c, [s*5,-227, s*14,-235, s*26,-226], INK, 5.5);
+  });
+  sketch(c, [[-2,-214],[9,-195],[1,-190],[-7,-195]], "#d9956f", o(0,{lw:3}));
+  // челюсть щелкуна
+  sketch(c, [[-23,-183],[23,-184],[21,-169],[-22,-168]], "#4a2220", o(0,{sharp:true, lw:3.5}));
+  for (let i = -17; i < 17; i += 8.5) sketch(c, [[i,-182],[i+7,-182],[i+7,-174],[i,-174]], "#f6efdd", o(0,{sharp:true, lw:1.6, j:1}));
+  sketch(c, [[-24,-171],[24,-172],[19,-154],[0,-143],[-20,-155]], "#eee9dc", o(7,{lw:4}));
+  [-1,1].forEach(s => sketch(c, [[0,-190],[s*16,-193],[s*34,-185],[s*44,-196],[s*39,-178],[s*19,-181],[0,-183]], "#eee9dc", o(0,{lw:3.5})));
+  // кивер, чуть набекрень
+  c.translate(0,-236); c.rotate(-0.045); c.translate(0,236);
+  sketch(c, [[-35,-238],[-43,-306],[0,-312],[44,-305],[35,-239]], k.dark, o(10,{sharp:true}));
+  sketch(c, [[-40,-249],[39,-250],[42,-233],[0,-228],[-42,-234]], "#33262b", o(0,{lw:4.5}));
+  stroke(c, [-39,-297, 0,-264, 40,-296], k.trim, 5);
+  sketch(c, [[0,-287],[7,-275],[20,-273],[10,-264],[13,-251],[0,-258],[-13,-251],[-10,-264],[-20,-273],[-7,-275]], k.trim, o(0,{sharp:true, lw:3, j:1}));
+  sketch(c, [[-4,-308],[-15,-330],[-6,-345],[6,-339],[18,-356],[24,-336],[11,-317],[6,-307]], k.plume, o(7,{lw:4}));
+  if (k.crown) drawCrown(c, 0, -322, 3.6);
+  c.restore();
+}
+
+// Байтерек на заднем плане: белая башня на трёх опорах с золотым шаром
+function drawBaiterek(x, y, sc) {
+  ctx.save(); ctx.translate(x, y); ctx.scale(sc, sc);
+  const body = "#e3eaf3", edge = "#51668f", gold = "#f0c63f", goldEdge = "#8a6a1c";
+  const o = (seed, extra) => Object.assign({sharp:true, lw:2, ink:edge, j:0.8, seed}, extra);
+  const hatch = { hatch:5, hatchColor:"rgba(70,100,160,0.3)" };
+  const pulse = 0.5 + 0.5*Math.sin(clock*2);
+  const glow = ctx.createRadialGradient(0, -296, 10, 0, -296, 120);       // мягкое свечение шара
+  glow.addColorStop(0, "rgba(255,215,100," + (0.45 + 0.15*pulse) + ")"); glow.addColorStop(1, "rgba(255,215,100,0)");
+  ctx.fillStyle = glow; ctx.fillRect(-130, -420, 260, 260);
+  ellipse(ctx, 10, 6, 84, 13, "rgba(40,55,100,0.3)");                      // тень на снегу
+  sketch(ctx, [[-11,-245],[11,-245],[17,-130],[-17,-130]], body, o(701, hatch));              // ствол
+  sketch(ctx, [[-13,0],[13,0],[11,-125],[-11,-125]], body, o(702, hatch));                      // средняя опора
+  sketch(ctx, [[-64,0],[-46,0],[-10,-138],[-20,-143]], body, o(703, hatch));                 // боковые опоры
+  sketch(ctx, [[64,0],[46,0],[10,-138],[20,-143]], body, o(704, hatch));
+  oval(ctx, 0, -138, 31, 7, "#cfd9e8", {lw:1.8, ink:edge, seed:705});                       // кольцо
+  stroke(ctx, [-7,-232, -7,-190, -8,-150], "rgba(81,102,143,0.6)", 1.2);                   // линии на стволе
+  stroke(ctx, [7,-232, 7,-190, 8,-150], "rgba(81,102,143,0.6)", 1.2);
+  sketch(ctx, [[-13,-242],[-39,-264],[-34,-286],[34,-286],[39,-264],[13,-242]], body, o(706, hatch));   // чаша под шаром
+  oval(ctx, 0, -302, 41, 41, gold, {lw:2.2, ink:goldEdge, j:1, hatch:6, hatchColor:"rgba(150,100,20,0.35)", seed:707});
+  stroke(ctx, [0,-343, -20,-302, 0,-261], goldEdge, 1.4);                                   // меридианы и экватор шара
+  stroke(ctx, [0,-343, 20,-302, 0,-261], goldEdge, 1.4);
+  stroke(ctx, [-40,-302, 0,-293, 40,-302], goldEdge, 1.4);
+  oval(ctx, -14, -319, 8, 6, "rgba(255,250,220,0.85)", {lw:0, seed:708});                   // блик
+  stroke(ctx, [0,-343, 0,-362, 0,-378], edge, 2.5);                                         // шпиль
+  oval(ctx, 0, -380, 5, 5, gold, {lw:1.2, ink:goldEdge, seed:709});
+  oval(ctx, -40, 3, 48, 10, "#f4f1e8", {lw:1.3, ink:"#7d90b3", j:2, seed:710});              // сугробы у основания
+  oval(ctx, 42, 4, 52, 10, "#f4f1e8", {lw:1.3, ink:"#7d90b3", j:2, seed:711});
+  ctx.restore();
+}
+
+// Крысиный король стоит в меню на месте ёлки
+function drawMenuKing() {
+  const k = { x:0, y:0, type:KING_TYPE, stun:0, frozen:0, flash:0, step:clock*4,
+              crowns:[true,true,true,true,true,true,true], glow:-1 };
+  ctx.save(); ctx.translate(1030, 540); ctx.scale(2.2, 2.2);
+  drawKing(k);
+  ctx.restore();
+}
+
+function drawLang() {
+  nightSky();
+  garland(10);
+  drawBaiterek(415, 606, 0.92);
+  nutcracker(250, 640);
+  drawMenuKing();
+  ctx.shadowColor = "rgba(0,0,0,0.6)"; ctx.shadowBlur = 12;
+  text("Тілді таңдаңыз", W/2, 130, 60, "#ffe082");
+  text("Выберите язык · Choose language", W/2, 200, 32, "#ffffff");
+  ctx.shadowBlur = 0;
+  const pick = l => () => { setLang(l); screen = "menu"; };
+  button(W/2, 320, 340, 80, "Қазақша", pick("kk"), 38);
+  button(W/2, 425, 340, 80, "Русский", pick("ru"), 38);
+  button(W/2, 530, 340, 80, "English", pick("en"), 38);
+}
+
+// Шестерёнка слева снизу открывает настройки со звуком
+let settingsOpen = false;
+function drawGear(x, y) {
+  const hover = mouse.x > x-28 && mouse.x < x+28 && mouse.y > y-28 && mouse.y < y+28;
+  button(x, y, 56, 56, "", () => settingsOpen = !settingsOpen);
+  ctx.save(); ctx.translate(x, y-1);
+  ctx.fillStyle = "#fff";
+  for (let i = 0; i < 8; i++) { ctx.rotate(Math.PI/4); ctx.fillRect(-4, -20, 8, 10); }
+  ctx.beginPath(); ctx.arc(0, 0, 14.5, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = hover ? "#e8454f" : "#c62f3b";
+  ctx.beginPath(); ctx.arc(0, 0, 6, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+function drawSettings() {
+  buttons = [];
+  ctx.fillStyle = "rgba(6,10,28,0.8)"; ctx.fillRect(0, 0, W, H);
+  box(ctx, W/2-230, 140, 460, 440, 22, "rgba(12,20,48,0.97)");
+  text("Настройки", W/2, 190, 40, "#ffe082");
+  button(W/2, 275, 340, 70, soundOn ? "Звук: вкл" : "Звук: выкл", () => setSound(!soundOn), 30);
+  text("Язык", W/2, 362, 26, "#dff3ff");
+  [["kk", "Қазақша"], ["ru", "Русский"], ["en", "English"]].forEach((l, i) => {
+    const x = W/2 + (i - 1)*150;
+    if (lang === l[0]) box(ctx, x-72, 389, 144, 62, 16, "#ffe082");   // рамка выбранного языка
+    button(x, 420, 134, 52, l[1], () => setLang(l[0]), 22);
+  });
+  button(W/2, 515, 340, 62, "Закрыть", () => settingsOpen = false, 28);
+}
+
+function drawMenu() {
+  nightSky();
+  garland(10);
+  drawBaiterek(415, 606, 0.92);
+  nutcracker(250, 640);
+  drawMenuKing();
+  ctx.shadowColor = "rgba(0,0,0,0.6)"; ctx.shadowBlur = 12;
+  text("ЩЕЛКУНЧИК", W/2, 120, 78, "#ffe082");
+  text("и Крысиный король", W/2, 192, 46, "#ffffff");
+  ctx.shadowBlur = 0;
+  button(W/2, H/2-20, 300, 90, "Играть", () => screen = "levels", 42);
+  button(W/2, H/2+90, 300, 90, "Магазин", () => screen = "shop", 42);
+}
+
+function abilityIcon(id, x, y, r) {
+  ellipse(ctx, x, y, r, r, "#2b5f9e");
+  ctx.save();
+  ctx.translate(x,y); ctx.scale(r/20, r/20);
+  ctx.strokeStyle = "#fff"; ctx.lineWidth = 2.5; ctx.lineCap = "round";
+  if (id === "volley") {
+    ellipse(ctx, 0, 0, 5, 5, "#fff");
+    for (let i = 0; i < 8; i++) ellipse(ctx, Math.cos(i*Math.PI/4)*13, Math.sin(i*Math.PI/4)*13, 3, 3, "#fff");
+  } else if (id === "frost") {             // ледяной куб
+    const face = (color, pts) => {
+      ctx.fillStyle = color; ctx.beginPath();
+      pts.forEach((p,i) => i ? ctx.lineTo(p[0],p[1]) : ctx.moveTo(p[0],p[1]));
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    };
+    ctx.lineWidth = 1.8; ctx.lineJoin = "round";
+    face("#e1f7ff", [[0,-14],[13,-7],[0,0],[-13,-7]]);
+    face("#8fd8f8", [[-13,-7],[0,0],[0,15],[-13,8]]);
+    face("#4fb3e8", [[13,-7],[0,0],[0,15],[13,8]]);
+    ctx.beginPath(); ctx.moveTo(-9,-1); ctx.lineTo(-9,5); ctx.stroke();
+  } else if (id === "money") {
+    for (let i = 0; i < 6; i++) {
+      ctx.rotate(Math.PI/3);
+      ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(0,-15);
+      ctx.moveTo(-4,-13); ctx.lineTo(0,-9); ctx.lineTo(4,-13); ctx.stroke();
+    }
+  } else if (id === "ball") {
+    ellipse(ctx, 3, 1, 10, 10, "#fff");
+    ctx.beginPath(); ctx.moveTo(-15,-5); ctx.lineTo(-8,-5); ctx.moveTo(-16,2); ctx.lineTo(-10,2); ctx.moveTo(-14,9); ctx.lineTo(-8,9); ctx.stroke();
+  } else if (id === "wall") {
+    box(ctx,-14,-10,8,22,2,"#fff"); box(ctx,6,-10,8,22,2,"#fff"); box(ctx,-6,-3,12,9,1,"#bfe8ff");
+  } else {
+    [[-8,-13,7],[0,-15,11],[8,-11,5]].forEach(l => {
+      ctx.beginPath(); ctx.moveTo(l[1], l[0]); ctx.lineTo(l[2], l[0]);
+      ctx.arc(l[2], l[0]-4, 4, Math.PI/2, -Math.PI*0.8, true); ctx.stroke();
+    });
+  }
+  ctx.restore();
+}
+
+function wrapText(str, x, y, width, size, color) {
+  str = tr(str);
+  ctx.font = "bold " + size + "px 'Trebuchet MS', Verdana, sans-serif";
+  let line = "";
+  for (const word of str.split(" ")) {
+    const next = line ? line + " " + word : word;
+    if (ctx.measureText(next).width > width && line) {
+      text(line, x, y, size, color); line = word; y += size*1.4;
+    } else line = next;
+  }
+  text(line, x, y, size, color);
+}
+
+// Улучшение на карточке: описание, цена и кнопка
+function upgradeBlock(x, desc, price, bought, action) {
+  wrapText(desc, x, 482, 280, 16, "#4fd8ff");
+  if (bought) text("Куплено", x, 528, 20, "#69f0ae");
+  else text("Цена: " + price + " снежинок", x, 528, 20);
+  const poor = !bought && save.money < price;
+  button(x, 568, 260, 52, bought ? "Улучшено" : poor ? "Не хватает" : "Улучшить", action, 24, bought || poor);
+}
+
+function skinCard(k, x) {
+  const worn = save.skin === k.id, own = save.skins[k.id];
+  ctx.save(); ctx.translate(x, 345); ctx.scale(0.58, 0.58);
+  nutcracker(0, 0, k);
+  ctx.restore();
+  text(k.name, x, 383, 28, "#ffe082");
+  wrapText(k.desc, x, 420, 280, 18, "#dff3ff");
+  if (own) text(worn ? "Надет сейчас" : "Куплен", x, 492, 21, "#69f0ae");
+  else text(k.reward ? "Награда за 5 уровень" : "Цена: " + k.price + " снежинок", x, 492, 22);
+  const locked = !own && k.reward, poor = !own && !k.reward && save.money < k.price;
+  const label = worn ? "Надет" : own ? "Надеть" : locked ? "Закрыт" : poor ? "Не хватает" : "Купить";
+  button(x, 560, 260, 56, label, () => takeSkin(k), 26, worn || poor || locked);
+}
+
+function drawShop() {
+  nightSky();
+  text("Магазин", W/2, 40, 42, "#ffe082");
+  [["abilities","Способности"],["skins","Скины"]].forEach((t,i) => {
+    const x = W/2 + (i ? 130 : -130), active = shopTab === t[0];
+    if (active) box(ctx, x-124, 69, 248, 56, 16, "#ffe082");   // рамка открытого раздела
+    button(x, 97, 238, 46, t[1], () => openTab(t[0]), 24);
+  });
+  box(ctx, W-320, 40, 290, 60, 14, "rgba(12,20,48,0.85)");
+  abilityIcon("money", W-285, 70, 20);
+  text("Снежинки: " + save.money, W-140, 71, 24);
+
+  const items = shopItems(), max = items.length - SHOP.visible;
+  shopView += (shopPos - shopView) * 0.2;
+  if (Math.abs(shopPos - shopView) < 0.005) shopView = shopPos;
+
+  ctx.save();
+  ctx.beginPath(); ctx.rect(115, 125, W-230, 485); ctx.clip();
+  items.forEach((a,i) => {
+    const x = W/2 + (i - 1 - shopView) * SHOP.step, basic = i < BASIC.length;
+    if (x < -200 || x > W+200) return;
+    box(ctx, x-162, 130, 324, 470, 18, "rgba(12,20,48,0.9)");
+    if (shopTab === "skins") { skinCard(a, x); return; }
+    abilityIcon(a.id, x, 198, 48);
+    text(a.name, x, 275, 29, "#ffe082");
+    wrapText(a.desc, x, 316, 280, 19, "#dff3ff");
+    text("Перезарядка: " + a.cooldown.toString().replace(".", ",") + " с", x, 426, 18, "#b388ff");
+    if (basic) {
+      text("Есть со старта: " + a.key, x, 452, 18, "#69f0ae");
+      if (a.id === "wall") upgradeBlock(x, "Улучшение: стена вдвое прочнее (60 HP)", WALL_UPGRADE.price, save.wallUp, upgradeWall);
+      if (a.id === "ball") upgradeBlock(x, "Улучшение: каждый 5-й снежок наносит 2 урона", BALL_UPGRADE.price, save.ballUp, upgradeBall);
+    } else if (!save.owned[a.id]) {
+      text("Цена: " + a.price + " снежинок", x, 475, 22);
+      const poor = save.money < a.price;
+      button(x, 560, 260, 56, poor ? "Не хватает" : "Купить", () => buy(a), 26, poor);
+    } else {
+      text("Куплено", x, 475, 22, "#69f0ae");
+      const label = binding === a.id ? "Нажми клавишу..." : "Клавиша: " + keyName(save.keys[a.id]);
+      button(x, 560, 260, 56, label, () => binding = a.id, 24);
+    }
+  });
+  ctx.restore();
+  // нажимаются только кнопки на видимых карточках
+  buttons = buttons.filter(b => b.x >= 115 && b.x + b.w <= W-115);
+
+  button(62, 365, 70, 100, "‹", () => scrollShop(-1), 52, shopPos === 0);
+  button(W-62, 365, 70, 100, "›", () => scrollShop(1), 52, shopPos === max);
+  for (let i = 0; i <= max && !binding; i++)
+    ellipse(ctx, W/2 + (i - max/2)*28, 622, 7, 7, i === shopPos ? "#ffe082" : "#59627a");
+
+  if (binding) text("Подойдут буквы (кроме WASD), цифры, пробел и Shift. Esc: отмена", W/2, 622, 18, "#fff");
+  button(W/2, 672, 220, 56, "Назад", () => { binding = null; screen = "menu"; });
+}
+
+function drawLevels() {
+  nightSky();
+  garland(10);
+  text("Выбери уровень", W/2, 140, 52, "#ffe082");
+  for (let i = 0; i < LEVEL_COUNT; i++) {
+    const x = W/2 + (i - (LEVEL_COUNT-1)/2)*150, y = 360;
+    const open = i < LEVELS.length;
+    button(x, y, 110, 110, open ? String(i+1) : "", () => startLevel(i === 0 ? TUTORIAL : i), 52, !open);   // 1 уровень: туториал
+    if (i === 0) text("Туториал", x, y+78, 20, "#dff3ff");
+    if (!open) {
+      ctx.strokeStyle = "#d5dbea"; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.arc(x, y-10, 15, Math.PI, 0); ctx.lineTo(x+15, y+2); ctx.moveTo(x-15,y-10); ctx.lineTo(x-15,y+2); ctx.stroke();
+      box(ctx, x-24, y-2, 48, 36, 6, "#d5dbea");
+      text(String(i+1), x, y+17, 22, "#3b4460");
+    }
+  }
+  button(W/2, 610, 220, 66, "Назад", () => screen = "menu");
+}
+
+// Ночь постепенно сменяется рассветом: солнце встаёт справа
+function drawSky(d) {
+  ctx.fillStyle = "rgba(10,20,60," + 0.34*(1-d) + ")"; ctx.fillRect(0,0,W,H);
+  if (d <= 0) return;
+  const sky = ctx.createLinearGradient(W,0,0,H);
+  sky.addColorStop(0, "rgba(255,150,80," + 0.50*d + ")");
+  sky.addColorStop(0.5, "rgba(255,140,160," + 0.28*d + ")");
+  sky.addColorStop(1, "rgba(255,225,200," + 0.12*d + ")");
+  ctx.fillStyle = sky; ctx.fillRect(0,0,W,H);
+  const sun = ctx.createRadialGradient(W,150,20, W,150,620);
+  sun.addColorStop(0, "rgba(255,245,190," + 0.95*d + ")");
+  sun.addColorStop(0.2, "rgba(255,200,100," + 0.55*d + ")");
+  sun.addColorStop(1, "rgba(255,170,90,0)");
+  ctx.fillStyle = sun; ctx.fillRect(0,0,W,H);
+}
+
+function drawGhost() {
+  if (screen !== "play" || mouse.y < 56 || (touchMode && buildId === null)) return;
+  const p = { x:mouse.x, y:mouse.y };
+  const error = placeError(p.x, p.y) || (G.towerCd > 0 ? "Башня ещё не готова" : null);
+  const color = error ? "#ff6b6b" : "#d8f4ff", edge = error ? "#c62828" : "#6cc4ee";
+  ctx.globalAlpha = 0.45;
+  if (!placeError(p.x, p.y)) for (const t of wallPartners(p)) drawWall(p, t, color, edge);
+  drawTower(p.x, p.y, color, edge);
+  ctx.globalAlpha = 1;
+  if (placeError(p.x, p.y)) return;
+  // пока здесь можно строить, показываем границу жара
+  ctx.strokeStyle = "rgba(255,140,40,0.7)"; ctx.lineWidth = 2; ctx.setLineDash([8,8]);
+  ctx.beginPath(); ctx.arc(FIRE.x, FIRE.y, MELT.radius, 0, Math.PI*2); ctx.stroke();
+  ctx.setLineDash([]);
+  if (towerMelts(p) || wallPartners(p).some(t => wallMelts(p,t))) {
+    ctx.shadowColor = "#000"; ctx.shadowBlur = 6;
+    text("Растает: слишком близко к огню", p.x, p.y-42, 17, "#ffb74d");
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawLevel(dt) {
+  const r = G.level.river;
+  ctx.save();
+  if (G.shake > 0 && screen === "play") ctx.translate(rand(-4,4), rand(-4,4));
+  ctx.drawImage(G.ground, 0, 0);
+  if (r) {
+    drawRiver(r);
+    for (const p of G.planks) drawPlank(r, p.y, 1);
+    if (G.builder) drawPlank(r, G.builder.y, G.builder.build / PLANK.time);
+  }
+  if (screen === "win") G.winDawn = Math.min(1, G.winDawn + dt*0.6);
+  const dawn = Math.max(G.winDawn, Math.min(1, Math.max(0, (G.time-G.level.dawn.start) / (G.level.dawn.full-G.level.dawn.start))));
+  drawSky(dawn);
+  drawFire(FIRE.x, FIRE.y, G.fireHp / FIRE.maxHp);
+
+  for (const h of G.holes) drawHole(h);
+  for (const l of G.logs) drawLog(l);
+  for (const l of G.logs) bar((l.x1+l.x2)/2, (l.y1+l.y2)/2 - 34, 50, l.hp/LOG.hp, "#8bc34a");
+  for (const w of G.walls) drawWall(w.a, w.b, "#cdeeff", "#5fb4e0");
+  for (const t of G.towers) drawTower(t.x, t.y, "#e3f7ff", "#6cc4ee");
+  for (const w of G.walls) bar((w.a.x+w.b.x)/2, (w.a.y+w.b.y)/2 - 18, 50, w.hp/w.max, "#4fc3f7");
+  for (const t of G.towers) bar(t.x, t.y - TOWER.r - 12, 40, t.hp/TOWER.hp, "#4fc3f7");
+
+  drawKingWarning();
+  for (const c of G.fallen) drawCrown(ctx, c.x, c.y, 1.2, c.y < c.floor ? c.t*9 : 0.5);
+  if (G.finale) {                       // поверженный король
+    ctx.save(); ctx.translate(G.finale.x, G.finale.y+25); ctx.scale(1, 0.4);
+    oval(ctx, 0, 0, 62, 55, "#6d6270", {lw:3, hatch:7, seed:320});
+    ctx.restore();
+  }
+  if (G.king) drawKing();
+  for (const m of G.mice) drawMouse(m);
+  drawHero();
+  if (G.tut && screen === "play" && TUT_STEPS[G.tut.i] && TUT_STEPS[G.tut.i].focus) {
+    const f = TUT_STEPS[G.tut.i].focus(), p = 0.5 + 0.5*Math.sin(clock*5);
+    ctx.save(); ctx.setLineDash([14,10]); ctx.lineWidth = 4; ctx.strokeStyle = "rgba(255,224,102," + (0.6+0.4*p) + ")";
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r + p*6, 0, Math.PI*2); ctx.stroke(); ctx.restore();
+  }
+  bar(FIRE.x, FIRE.y+44, 80, G.fireHp/FIRE.maxHp, "#ffb300");
+
+  for (const b of G.balls) {
+    const strong = b.damage > 1, r = strong ? BALL.r+4 : BALL.r;
+    if (strong) ellipse(ctx, b.x, b.y, r+7, r+7, "rgba(80,200,255,0.45)");
+    const v = Math.hypot(b.vx, b.vy), ux = b.vx/v, uy = b.vy/v;
+    [-5,0,5].forEach((k,i) => {          // штрихи за летящим снежком
+      const end = r + (i === 1 ? 20 : 13);
+      stroke(ctx, [b.x-ux*r-uy*k, b.y-uy*r+ux*k, b.x-ux*(r+8)-uy*k, b.y-uy*(r+8)+ux*k,
+                   b.x-ux*end-uy*k, b.y-uy*end+ux*k], "rgba(255,255,255,0.7)", 1.5);
+    });
+    oval(ctx, b.x, b.y, r, r*0.94, strong ? "#b3e5fc" : "#f7f5ee",
+         {lw:1.6, ink:strong ? "#0d5f8c" : "#586c92", hatch:3.5, hatchColor:"rgba(70,100,160,0.4)", seed:123});
+  }
+  for (const p of G.parts) ellipse(ctx, p.x, p.y, 3, 3, p.color);
+  if (G.frostFx) {
+    const k = G.frostFx.life / 0.6;
+    ellipse(ctx, G.frostFx.x, G.frostFx.y, ability("frost").radius, ability("frost").radius, "rgba(170,230,255," + 0.45*k + ")");
+  }
+  if (G.blizzard > 0) {
+    ctx.fillStyle = "rgba(225,240,255,0.22)"; ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle = "rgba(255,255,255,0.75)"; ctx.lineWidth = 2;
+    ctx.beginPath();
+    for (let i = 0; i < 160; i++) {
+      const x = (i*173 + clock*700) % (W+100) - 50, y = (i*97 + clock*220) % H;
+      ctx.moveTo(x,y); ctx.lineTo(x-22, y-7);
+    }
+    ctx.stroke();
+  }
+  drawDarkness();
+  ctx.restore();
+  if (!G.finale) drawGhost();
+  drawSnow(dt);   // снег под панелью, чтобы не мешал читать
+
+  // верхняя панель
+  box(ctx, 8, 8, W-16, 46, 12, "rgba(12,20,48,0.85)");
+  text("Костёр " + Math.ceil(G.fireHp), 24, 32, 20, "#ffd27a", "left");
+  bar(230, 29, 140, G.fireHp/FIRE.maxHp, "#ffb300");
+  if (G.tut) text("Туториал", 400, 32, 20); else text("Волна " + G.wave + " / " + G.level.waves.length, 400, 32, 20);
+  if (!G.tut) text("Мышей осталось: " + (G.queue.length + G.mice.length), 590, 32, 20);
+  if (G.holes.length) text("Рвы: " + G.holes.length, 790, 32, 20, "#ffab91");
+  text("Башни: " + G.towers.length + " / " + G.towerLimit, 1080, 32, 20);
+  text("Esc: пауза", W-24, 32, 15, "#aab6d6", "right");
+
+  // способности: строка под HP костра
+  box(ctx, 8, 60, panelWidth(), 44, 12, "rgba(12,20,48,0.85)");
+  // у улучшенного снежка показываем счёт до сильного броска
+  const count = G.thrown % BALL_UPGRADE.every + 1;
+  text((touchMode ? "Снежок" : "ЛКМ снежок") + (save.ballUp ? " " + count + "/" + BALL_UPGRADE.every : ""), 90, 74, 16,
+       save.ballUp && count === BALL_UPGRADE.every ? "#4fd8ff" : "#dff3ff");
+  bar(90, 89, 120, 1 - G.ballCd/BALL.cooldown, "#ffffff");
+  text(touchMode ? "Башня" : "ПКМ башня", 238, 74, 16, "#dff3ff");
+  bar(238, 89, 120, 1 - G.towerCd/TOWER.cooldown, "#4fc3f7");
+  ABILITIES.filter(a => save.owned[a.id] && !inTutorial()).forEach((a,i) => {
+    const x = 320 + i*130, left = G.abilityCd[a.id] || 0;
+    abilityIcon(a.id, x+22, 82, 16);
+    text((touchMode ? "" : keyName(save.keys[a.id]) + ": ") + a.short, x+81, 74, 14, left > 0 ? "#8d99bd" : "#fff");
+    bar(x+81, 89, 76, 1 - left/a.cooldown, "#b388ff");
+    if (left > 0) {   // секунды до готовности поверх затемнённой иконки
+      ellipse(ctx, x+22, 82, 16, 16, "rgba(8,14,36,0.8)");
+      text(String(Math.ceil(left)), x+22, 83, 16, "#fff");
+    }
+  });
+
+  if (G.time < 15 && screen === "play" && !G.tut) {
+    box(ctx, W/2-500, H-62, 1000, 46, 12, "rgba(12,20,48,0.85)");
+    text(touchMode && G.index === 0 ? TOUCH_HINT : G.level.hint, W/2, H-38, 20);
+  }
+  drawBossBar();
+  if (G.tut) drawTutPanel();
+  if (G.banner && screen === "play") {
+    box(ctx, W/2-330, 112, 660, 42, 12, "rgba(60,14,36,0.9)");
+    text(G.banner.str, W/2, 134, 21, "#ffe082");
+  }
+  if (G.finale) {
+    ctx.shadowColor = "rgba(0,0,0,0.8)"; ctx.shadowBlur = 14;
+    text("С Новым годом!", W/2, 215, 72, "#ffe082");
+    if (G.reward) text("Награда: " + WIN_REWARD + " снежинок и скин «Принц»", W/2, 275, 28, "#ffffff");
+    ctx.shadowBlur = 0;
+  }
+}
+
+function drawTutPanel() {
+  const t = G.tut, step = TUT_STEPS[t.i];
+  if (!step || screen !== "play") return;
+  box(ctx, 250, H-168, 780, 154, 16, "rgba(12,20,48,0.93)");
+  text("Шаг " + (t.i+1) + " из " + TUT_STEPS.length + ": " + step.title, W/2, H-146, 22, "#ffe082");
+  wrapText((touchMode && TOUCH_TUT[t.i]) || step.text, W/2, H-114, 730, 19, "#dff3ff");
+  if (step.info) button(1130, H-90, 170, 56, "Дальше", tutAdvance, 26);
+  else text("Выполни задание, чтобы продолжить", W/2, H-30, 16, "#8fa3cf");
+}
+
+function drawTutEnd() {
+  ctx.fillStyle = "rgba(6,10,28,0.78)"; ctx.fillRect(0,0,W,H);
+  box(ctx, W/2-370, 130, 740, 440, 22, "rgba(12,20,48,0.96)");
+  text("Туториал пройден!", W/2, 190, 48, "#ffe082");
+  wrapText("Новые способности и улучшения можно купить в магазине: снежный залп, мороз, метель, сильный снежок и прочные стены.", W/2, 275, 640, 25, "#dff3ff");
+  if (G.earned) text("Получено: +" + G.earned + " снежинок", W/2, 372, 30, "#ffe082");
+  button(W/2, 430, 320, 62, "В магазин", () => screen = "shop", 30);
+  button(W/2, 510, 320, 62, "В меню", () => screen = "menu", 30);
+}
+
+function drawTip() {
+  const type = G.tips[0], info = MOUSE_INFO[type], t = type === "king" ? null : MOUSE_TYPES[type];
+  ctx.fillStyle = "rgba(6,10,28,0.78)"; ctx.fillRect(0,0,W,H);
+  box(ctx, W/2-380, 110, 760, 500, 22, "rgba(12,20,48,0.96)");
+  text("Новый враг!", W/2, 165, 30, "#ffb3c1");
+  text(info.name, W/2, 215, 46, "#ffe082");
+  ctx.save();
+  ctx.beginPath(); ctx.arc(W/2, 340, 78, 0, Math.PI*2); ctx.fillStyle = "rgba(195,207,224,0.9)"; ctx.fill();
+  ctx.translate(W/2, 345);
+  if (t) {
+    ctx.scale(3.4, 3.4);
+    drawMouse({ x:0, y:0, type:t, hp:t.hp, angle:0, action:"move", phase:clock*10, flash:0, frozen:0, jump:null, dig:0, dug:false, look:0, face:1 });
+  } else {                               // король: короны и мордочка
+    ctx.scale(0.9, 0.9);
+    for (let i = 0; i < 7; i++) {
+      const x = (i-3)*24, y = -8 - (1-((i-3)/3)**2)*14;
+      oval(ctx, x, y, 12, 13, "#6d6270", {lw:1.8, seed:400+i});
+      drawCrown(ctx, x, y-17, 0.85);
+    }
+  }
+  ctx.restore();
+  wrapText(info.text, W/2, 448, 680, 22, "#dff3ff");
+  button(W/2, 568, 280, 54, "Продолжить", nextTip, 28);
+}
+
+function drawOverlay(title, color, items, shade) {
+  ctx.fillStyle = "rgba(6,10,28," + (shade || 0.7) + ")"; ctx.fillRect(0,0,W,H);
+  ctx.shadowColor = "rgba(0,0,0,0.7)"; ctx.shadowBlur = 12;
+  text(title, W/2, 200, 62, color);
+  ctx.shadowBlur = 0;
+  items.forEach((it,i) => button(W/2, 330 + i*94, 300, 70, it[0], it[1]));
+}
+
+function drawIntro(dt) {
+  G.intro -= dt;
+  const t = G.intro, a = Math.max(0, Math.min(1, (3 - t)/0.4, t/0.6));
+  ctx.fillStyle = "rgba(6,10,28," + 0.74*Math.max(0, Math.min(1, t/0.6)) + ")"; ctx.fillRect(0, 0, W, H);
+  ctx.globalAlpha = a;
+  ctx.shadowColor = "rgba(0,0,0,0.7)"; ctx.shadowBlur = 14;
+  text("Уровень " + (G.level.tutorial ? 1 : G.index + 1), W/2, 285, 84, "#ffffff");
+  ctx.fillStyle = "#ffe082"; ctx.fillRect(W/2 - 170, 345, 340, 4);
+  text(G.level.tutorial ? "Туториал" : LEVEL_NAMES[G.index], W/2, 415, 52, "#ffe082");
+  ctx.shadowBlur = 0; ctx.globalAlpha = 1;
+  if (t <= 0) screen = "play";
+}
+
+let lastScreen = "menu";
+function render(dt) {
+  clock += dt;
+  ctx.setTransform(pixel,0,0,pixel,0,0);
+  buttons = [];
+  if (screen === "lang") drawLang();
+  else if (screen === "menu") drawMenu();
+  else if (screen === "levels") drawLevels();
+  else if (screen === "shop") drawShop();
+  else drawLevel(dt);
+  if (screen === "menu" || screen === "levels" || screen === "lang") drawSnow(dt);
+  if (screen === "play") drawTouchUI();
+  else { touchBtns = []; joy.id = null; joy.x = joy.y = 0; aimId = null; buildId = null; buildMode = false; }   // в магазине снег не мешает читать
+
+  const again = ["Заново", () => startLevel(G.index)];
+  const toMenu = ["В меню", () => screen = "menu"];
+  if (screen === "intro") drawIntro(dt);
+  if (screen === "tip") drawTip();
+  if (screen === "tutend") drawTutEnd();
+  if (screen === "pause") drawOverlay("Пауза", "#fff", [["Продолжить", () => screen = "play"], again, toMenu]);
+  if (screen === "win")   drawOverlay(G.level.king ? "С Новым годом!" : "Победа! Костёр горит", "#ffe082", [again, toMenu], 0.35);
+  if (screen === "win" && G.earned) text("Получено: +" + G.earned + " снежинок", W/2, 262, 32, "#ffe082");
+  if (screen === "lose")  drawOverlay(G.loseText, "#9fd8ff", [again, toMenu]);
+  if (screen !== "play") {
+    if (settingsOpen) drawSettings();
+    drawGear(42, 680);
+  }
+  if (screen !== lastScreen) {          // сигнал победы и поражения
+    if (screen === "win") sfx("win"); else if (screen === "lose") sfx("lose");
+    lastScreen = screen;
+  }
+  canvas.style.cursor = screen === "play" ? "crosshair" : "default";
+}
+
+// ===================== УПРАВЛЕНИЕ =====================
+function setMouse(e) {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * W / r.width;
+  mouse.y = (e.clientY - r.top) * H / r.height;
+}
+addEventListener("mousemove", setMouse);
+addEventListener("contextmenu", e => e.preventDefault());
+// ===================== СЕНСОРНОЕ УПРАВЛЕНИЕ =====================
+// Левая часть экрана: джойстик. Правая: бросок снежка в точку касания (держишь палец, снежки летят подряд).
+// Кнопки справа внизу: башня и способности. Башню строят так: нажать «Башня», провести пальцем и отпустить на нужном месте.
+const TOUCH_HINT = "Левый палец: ходить. Правый: бросать снежки. Кнопка «Башня»: построить башню. Две башни рядом образуют стену";
+const TOUCH_TUT = [
+  "Води левым пальцем по экрану: джойстик появится под ним. Пройди немного в любую сторону.",
+  "Коснись правой половины экрана, чтобы бросить снежок в эту точку. Если держать палец, снежки летят подряд. Перезарядка 0,5 секунды. Брось 3 снежка.",
+  "Нажми кнопку «Башня», проведи пальцем по полю и отпусти там, где нужно строить. Две башни не дальше 180 пикселей друг от друга образуют стену. Красный силуэт значит «здесь нельзя»."
+];
+let touchMode = false, lastTouch = -9999, aimId = null, buildId = null, buildMode = false;
+const joy = { id:null, x:0, y:0, bx:0, by:0, kx:0, ky:0 };
+const JOY_R = 64;
+let touchBtns = [];
+
+function aimPt() {      // на телефоне мороз бьёт по ближайшему врагу
+  if (!touchMode) return mouse;
+  const h = G.hero;
+  let best = null, bd = Infinity;
+  for (const m of G.king ? [...G.mice, G.king] : G.mice) {
+    const d = dist(m.x, m.y, h.x, h.y);
+    if (d < bd) { bd = d; best = m; }
+  }
+  return best ? { x:best.x, y:best.y } : mouse;
+}
+
+function drawTouchUI() {
+  touchBtns = [];
+  if (!touchMode) return;
+  ctx.save();
+  if (joy.id !== null) {
+    ctx.fillStyle = "rgba(255,255,255,0.12)"; ctx.strokeStyle = "rgba(255,255,255,0.45)"; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(joy.bx, joy.by, JOY_R, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.55)";
+    ctx.beginPath(); ctx.arc(joy.kx, joy.ky, 28, 0, Math.PI*2); ctx.fill();
+  } else {
+    ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 3; ctx.setLineDash([10, 10]);
+    ctx.beginPath(); ctx.arc(150, 590, JOY_R, 0, Math.PI*2); ctx.stroke();
+  }
+  ctx.restore();
+  const add = (x, y, r, action) => touchBtns.push({ x, y, r, action });
+  // пауза
+  ellipse(ctx, 1225, 95, 28, 28, "rgba(12,20,48,0.8)");
+  box(ctx, 1215, 84, 6, 22, 2, "#fff"); box(ctx, 1229, 84, 6, 22, 2, "#fff");
+  add(1225, 95, 28, () => screen = "pause");
+  // башня
+  const tx = 1215, ty = 540;
+  abilityIcon("wall", tx, ty, 46);
+  if (buildMode) { ctx.strokeStyle = "#ffe082"; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(tx, ty, 52, 0, Math.PI*2); ctx.stroke(); }
+  if (G.towerCd > 0) { ellipse(ctx, tx, ty, 46, 46, "rgba(8,14,36,0.8)"); text(String(Math.ceil(G.towerCd)), tx, ty+1, 30, "#fff"); }
+  text("Башня", tx, ty+64, 16, "#dff3ff");
+  add(tx, ty, 46, () => { buildMode = !buildMode; sfx("click"); });
+  // способности
+  ABILITIES.filter(a => save.owned[a.id] && !inTutorial()).forEach((a, i) => {
+    const x = 1215 - i*110, y = 655, left = G.abilityCd[a.id] || 0;
+    abilityIcon(a.id, x, y, 40);
+    if (left > 0) { ellipse(ctx, x, y, 40, 40, "rgba(8,14,36,0.8)"); text(String(Math.ceil(left)), x, y+1, 26, "#fff"); }
+    add(x, y, 40, () => useAbility(a.id));
+  });
+}
+
+const gamePt = e => {
+  const r = canvas.getBoundingClientRect();
+  return { x:(e.clientX - r.left) * W / r.width, y:(e.clientY - r.top) * H / r.height };
+};
+const inRect = (b, x, y) => x >= b.x && x <= b.x+b.w && y >= b.y && y <= b.y+b.h;
+
+function menuPress() {
+  const b = buttons.find(b => inRect(b, mouse.x, mouse.y));
+  if (b) { sfx("click"); buttons = []; b.action(); }
+  else if (screen === "shop" && !settingsOpen) swipeFrom = mouse.x;
+  else if (screen === "intro" && !settingsOpen) screen = "play";
+}
+function releaseSwipe() {
+  if (swipeFrom === null) return;
+  if (screen === "shop" && Math.abs(mouse.x - swipeFrom) > 80) scrollShop(mouse.x < swipeFrom ? 1 : -1);
+  swipeFrom = null;
+}
+
+canvas.addEventListener("mousedown", e => {
+  e.preventDefault();
+  if (performance.now() - lastTouch < 700) return;   // браузер дублирует касание как клик мышью
+  touchMode = false;
+  setMouse(e);
+  if (screen === "play") {
+    const tb = G.tut && buttons.find(b => inRect(b, mouse.x, mouse.y));
+    if (tb) { sfx("click"); tb.action(); return; }
+    if (e.button === 0) throwBall(mouse.x, mouse.y);
+    if (e.button === 2) buildTower(mouse.x, mouse.y);
+  } else if (e.button === 0) menuPress();
+});
+addEventListener("mouseup", e => {
+  if (swipeFrom === null) return;
+  setMouse(e);
+  releaseSwipe();
+});
+
+canvas.addEventListener("pointerdown", e => {
+  if (e.pointerType !== "touch") return;
+  e.preventDefault();
+  lastTouch = performance.now(); touchMode = true;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  const p = gamePt(e);
+  mouse.x = p.x; mouse.y = p.y;
+  if (screen !== "play") { menuPress(); return; }
+  const tb = G.tut && buttons.find(b => inRect(b, p.x, p.y));
+  if (tb) { sfx("click"); tb.action(); return; }
+  const tt = touchBtns.find(b => dist(p.x, p.y, b.x, b.y) <= b.r + 8);
+  if (tt) { tt.action(); return; }
+  if (buildMode) { if (buildId === null) buildId = e.pointerId; return; }
+  if (p.x < W*0.45 && joy.id === null) {
+    Object.assign(joy, { id:e.pointerId, bx:p.x, by:p.y, kx:p.x, ky:p.y, x:0, y:0 });
+  } else if (aimId === null) {
+    aimId = e.pointerId;
+    throwBall(p.x, p.y);
+  }
+});
+canvas.addEventListener("pointermove", e => {
+  if (e.pointerType !== "touch") return;
+  const p = gamePt(e);
+  if (e.pointerId === joy.id) {
+    const dx = p.x - joy.bx, dy = p.y - joy.by, d = Math.hypot(dx, dy), k = Math.min(d, JOY_R);
+    joy.kx = joy.bx + (d ? dx/d*k : 0); joy.ky = joy.by + (d ? dy/d*k : 0);
+    joy.x = d ? dx/d*k/JOY_R : 0; joy.y = d ? dy/d*k/JOY_R : 0;
+  } else if (e.pointerId === aimId || e.pointerId === buildId) { mouse.x = p.x; mouse.y = p.y; }
+});
+function touchEnd(e, cancelled) {
+  if (e.pointerType !== "touch") return;
+  lastTouch = performance.now();
+  const p = gamePt(e);
+  if (screen !== "play") { mouse.x = p.x; mouse.y = p.y; releaseSwipe(); return; }
+  if (e.pointerId === joy.id) { joy.id = null; joy.x = joy.y = 0; }
+  if (e.pointerId === aimId) aimId = null;
+  if (e.pointerId === buildId) {
+    buildId = null;
+    mouse.x = p.x; mouse.y = p.y;
+    if (!cancelled && p.y > 56 && buildTower(p.x, p.y)) buildMode = false;
+  }
+}
+canvas.addEventListener("pointerup", e => touchEnd(e, false));
+canvas.addEventListener("pointercancel", e => touchEnd(e, true));
+// телефон повернули вертикально: ставим игру на паузу
+addEventListener("resize", () => {
+  if (innerHeight > innerWidth && matchMedia("(pointer:coarse)").matches && screen === "play") screen = "pause";
+});
+
+addEventListener("wheel", e => {
+  const d = e.deltaX || e.deltaY;
+  if (screen === "shop" && d) scrollShop(Math.sign(d));
+});
+addEventListener("keyup", e => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+addEventListener("keydown", e => {
+  if (e.code === "Space") e.preventDefault();
+  if (screen === "shop" && binding) {
+    if (e.code === "Escape" || bindKey(binding, e.code)) binding = null;
+    return;
+  }
+  if (settingsOpen) { if (e.code === "Escape") settingsOpen = false; return; }
+  if (screen === "intro") { screen = "play"; return; }
+  if (screen === "shop" && (e.code === "ArrowLeft" || e.code === "ArrowRight"))
+    scrollShop(e.code === "ArrowLeft" ? -1 : 1);
+  if (e.code === "KeyM" && !e.repeat) setSound(!soundOn);
+  if (screen === "play" && G.tut && TUT_STEPS[G.tut.i] && TUT_STEPS[G.tut.i].info && (e.code === "Enter" || e.code === "Space")) tutAdvance();
+  if (screen === "tip" && (e.code === "Enter" || e.code === "Space")) { sfx("click"); nextTip(); }
+  if (screen === "play" && !e.repeat) {
+    const a = ABILITIES.find(a => save.keys[a.id] === e.code);
+    if (a) useAbility(a.id);
+  }
+  keys.add(e.code);   // по коду клавиши, поэтому работает и на русской раскладке
+  if (e.key !== "Escape") return;
+  if (screen === "play") screen = "pause";
+  else if (screen === "pause") screen = "play";
+});
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden && screen === "play") screen = "pause";
+});
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.max(0, Math.min(0.05, (now - last) / 1000));
+  last = now;
+  update(dt);
+  render(dt);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
